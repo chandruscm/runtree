@@ -100,7 +100,7 @@ cargo build --locked --offline --release --bin runtree
 ./target/release/runtree docs --schema personal | cmp - schema/runtree.local.schema.json
 ```
 
-After editing `crates/runtree-protocol/src/config.rs`, rebuild the release binary,
+After editing `crates/runtree-protocol/src/config.rs` (or `crates/runtree-protocol/src/config/`), rebuild the release binary,
 then regenerate the schema with `./target/release/runtree docs --schema > schema/runtree.schema.json`.
 Also regenerate `./target/release/runtree docs --schema personal > schema/runtree.local.schema.json`.
 Review and commit both generated diffs with the configuration change.

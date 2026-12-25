@@ -30,37 +30,32 @@ use runtree_protocol::{
     RuntreeResult, ServiceOrigin, ServiceState, WorktreeInfo, is_valid_env_key,
 };
 
-use crate::output::{lifecycle_json, outln, print_json_ok, should_emit_json};
+use crate::output::{self, lifecycle_json, outln, print_json_ok, should_emit_json};
 
-use crate::*;
+use crate::cli_args::Commands;
+use crate::worktree::task_preview;
+use crate::{RunContext, eval_env_commands_cli, is_tty_interactive, prompts, selector_arg, target};
 
 pub(crate) async fn handle_start_cmd(
     run: RunContext<'_>,
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
+    let commands = run.commands();
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
         select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Start {
+    match cmd {
+        Commands::Start {
             services,
             interactive,
             save_preset,
@@ -78,7 +73,7 @@ pub(crate) async fn handle_start_cmd(
             foreground,
             env_passthrough,
             refresh_env,
-        }) => {
+        } => {
             if allow_missing_env && !dry_run {
                 return Err(RuntreeError::new(
                     "INVALID_ARGS",
@@ -93,7 +88,6 @@ pub(crate) async fn handle_start_cmd(
             let catalog = runtree_core::composition::catalog(&loaded.config);
             let supplied = g_env.is_some() || !services.is_empty() || !select.is_empty();
             let request = target::composition_request(&catalog, g_env, services, select)?;
-            let commands = commands();
             let prefix = commands.for_worktree(wt_path);
             let launch_flags = || {
                 let mut flags = String::new();
@@ -1238,33 +1232,24 @@ pub(crate) async fn handle_start_cmd(
 
 pub(crate) async fn handle_stop_cmd(run: RunContext<'_>, cmd: Commands) -> RuntreeResult<ExitCode> {
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
-        select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Stop {
+    match cmd {
+        Commands::Stop {
             services,
             all,
             force,
             compact,
-        }) => {
+        } => {
             let opts = StopOptions {
                 force,
                 services,
@@ -1366,34 +1351,25 @@ pub(crate) async fn handle_restart_cmd(
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
-        select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Restart {
+    match cmd {
+        Commands::Restart {
             services,
             compact,
             no_wait,
             yes,
             refresh_env,
-        }) => {
+        } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
@@ -1493,28 +1469,19 @@ pub(crate) async fn handle_verify_cmd(
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
-        select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Verify { check, compact }) => {
+    match cmd {
+        Commands::Verify { check, compact } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
@@ -1716,35 +1683,27 @@ pub(crate) async fn handle_verify_cmd(
 }
 
 pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> RuntreeResult<ExitCode> {
+    let commands = run.commands();
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
-        select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Run {
+    match cmd {
+        Commands::Run {
             task,
             dry_run,
             yes,
             set_env,
             refresh_env,
-        }) => {
+        } => {
             let mut env_overrides: BTreeMap<String, String> = BTreeMap::new();
             for pair in &set_env {
                 let Some((k, v)) = pair.split_once('=') else {
@@ -1865,7 +1824,7 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
             };
             flow.finish().map_err(prompt_error)?;
 
-            let prefix = commands().for_worktree(wt_path);
+            let prefix = commands.for_worktree(wt_path);
             if dry_run {
                 if should_emit_json(g_json) {
                     let confirm = if resolved_task.confirm { " --yes" } else { "" };

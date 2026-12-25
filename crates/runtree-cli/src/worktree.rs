@@ -22,9 +22,9 @@ use runtree_protocol::{
     parse_age_duration_secs,
 };
 
-use crate::output::{outln, print_json_ok, should_emit_json};
-
-use crate::*;
+use crate::cli_args::WtCommands;
+use crate::output::{self, outln, print_json_ok, should_emit_json};
+use crate::target;
 
 pub(crate) fn task_phases(
     env: &runtree_protocol::EnvironmentConfig,

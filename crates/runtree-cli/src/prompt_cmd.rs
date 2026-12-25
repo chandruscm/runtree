@@ -15,9 +15,8 @@ use runtree_protocol::{
     ServiceScope, WorktreeInfo,
 };
 
-use crate::output::{outln, print_json_ok, should_emit_json};
-
-use crate::*;
+use crate::init;
+use crate::output::{self, outln, print_json_ok, should_emit_json};
 
 /// Preserve the caller's targets when a command is copied into another shell.
 pub(crate) struct CommandContext {

@@ -10,14 +10,14 @@ use crate::cli_args::{Commands, VERSION};
 use crate::output::{outln, print_json_ok};
 
 pub(crate) fn handle_docs_cmd(cmd: Commands, g_json: bool) -> RuntreeResult<ExitCode> {
-    match Some(cmd) {
-        Some(Commands::Docs {
+    match cmd {
+        Commands::Docs {
             fields_only: true,
             section,
             field,
             def,
             ..
-        }) if section.is_some()
+        } if section.is_some()
             || field.is_some()
             || def
                 .as_deref()
@@ -30,9 +30,9 @@ pub(crate) fn handle_docs_cmd(cmd: Commands, g_json: bool) -> RuntreeResult<Exit
             )
             .with_hint("Run `runtree docs --schema EnvironmentConfig --fields-only --json`."))
         }
-        Some(Commands::Docs {
+        Commands::Docs {
             section: Some(sec), ..
-        }) => {
+        } => {
             let sections = list_doc_sections();
             if sec.eq_ignore_ascii_case("list") {
                 if g_json {
@@ -89,7 +89,7 @@ pub(crate) fn handle_docs_cmd(cmd: Commands, g_json: bool) -> RuntreeResult<Exit
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Docs {
+        Commands::Docs {
             schema,
             compact,
             props,
@@ -97,7 +97,7 @@ pub(crate) fn handle_docs_cmd(cmd: Commands, g_json: bool) -> RuntreeResult<Exit
             field,
             def,
             ..
-        }) if schema || props || fields_only || field.is_some() || def.is_some() => {
+        } if schema || props || fields_only || field.is_some() || def.is_some() => {
             let text = render_schema_output(
                 def.as_deref(),
                 compact,
@@ -108,11 +108,11 @@ pub(crate) fn handle_docs_cmd(cmd: Commands, g_json: bool) -> RuntreeResult<Exit
             )?;
             write_document(&format!("{text}\n"))
         }
-        Some(Commands::Schema) => {
+        Commands::Schema => {
             let text = render_schema_output(None, false, false, None, false, false)?;
             write_document(&format!("{text}\n"))
         }
-        Some(Commands::Docs { .. }) => {
+        Commands::Docs { .. } => {
             if g_json {
                 print_json_ok(
                     json!({ "version": VERSION, "docs": render_built_in_docs() }),
@@ -123,7 +123,6 @@ pub(crate) fn handle_docs_cmd(cmd: Commands, g_json: bool) -> RuntreeResult<Exit
             }
             Ok(ExitCode::Ok)
         }
-
         _ => unreachable!(),
     }
 }

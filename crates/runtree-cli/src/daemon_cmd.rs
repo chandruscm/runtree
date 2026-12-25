@@ -4,9 +4,8 @@ use runtree_daemon::client::DaemonClient;
 use runtree_daemon::tls::{get_tls_status, trust_local_ca};
 use runtree_protocol::{ExitCode, RuntreeResult};
 
+use crate::cli_args::{DaemonCommands, TlsCommands};
 use crate::output::{outln, print_json_ok, should_emit_json};
-
-use crate::*;
 
 pub(crate) async fn handle_daemon_cmd(
     action: DaemonCommands,

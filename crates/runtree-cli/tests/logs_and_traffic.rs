@@ -1865,7 +1865,7 @@ services:
             secret: true
         logs:
           command: ./slow-logs
-          timeout: 600ms
+          timeout: 1500ms
           hint: "Narrow --since or raise logs.timeout."
 "#,
     )
@@ -1907,7 +1907,7 @@ services:
     let timed = cli_json(&repo, &state, &["logs", "slowapi", "--id", &run_id], 6);
     assert_eq!(timed["ok"], false);
     assert_eq!(timed["error"]["code"], "LOG_COMMAND_TIMEOUT");
-    assert_eq!(timed["error"]["details"]["timeoutMs"], 600);
+    assert_eq!(timed["error"]["details"]["timeoutMs"], 1500);
     assert_eq!(
         timed["error"]["hint"],
         "Narrow --since or raise logs.timeout."

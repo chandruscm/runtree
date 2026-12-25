@@ -69,7 +69,7 @@ The repository also includes `.editorconfig` and `.gitattributes` to keep line e
 
 ### Keeping the JSON Schemas in Sync
 
-Whenever you edit configuration types in `crates/runtree-protocol/src/config.rs`, regenerate both committed schemas and commit the diffs with your change:
+Whenever you edit configuration types or schema definitions in `crates/runtree-protocol/src/config.rs` (or `crates/runtree-protocol/src/config/`), regenerate both committed schemas and commit the diffs with your change:
 
 ```sh
 cargo run --locked --bin runtree -- docs --schema > schema/runtree.schema.json
@@ -81,7 +81,7 @@ CI verifies that both `schema/runtree.schema.json` and `schema/runtree.local.sch
 ## Pull Request Guidelines
 
 - **Keep PRs focused.** Address one bug or feature per PR; separate unrelated formatting or refactoring into its own PR.
-- **Include tests.** Cover new behavior and edge cases with unit tests (`runtree-protocol`, `runtree-core`, `runtree-tui`) or integration tests (`crates/runtree-cli/tests/cli_integration.rs`).
+- **Include tests.** Cover new behavior and edge cases with unit tests (`runtree-protocol`, `runtree-core`, `runtree-tui`) or integration tests under `crates/runtree-cli/tests/`.
 - **Update user-facing docs when behavior changes.** Keep CLI help text, offline docs (`runtree docs`), `README.md`, and generated schema/guides in sync with code changes.
 - **Formatting and CI:** Run `cargo fmt --all` and confirm `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace` pass before opening a PR. `main` uses a linear history (Squash or Rebase merges).
 

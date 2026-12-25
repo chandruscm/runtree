@@ -10,9 +10,8 @@ use runtree_protocol::{
     ServiceOrigin, ServiceState,
 };
 
-use crate::output::{outln, print_json_ok, should_emit_json};
-
-use crate::*;
+use crate::output::{self, outln, print_json_ok, should_emit_json};
+use crate::{is_tty_interactive, prompts};
 
 pub(crate) fn build_compact_deployment_json(dep: &DeploymentStatus) -> serde_json::Value {
     let mut services_map = serde_json::Map::new();

@@ -14,9 +14,8 @@ use runtree_protocol::{
     ExitCode, LogQueryRequest, RuntreeError, RuntreeResult, is_valid_env_key, parse_duration_ms,
 };
 
-use crate::output::{outln, print_json_ok, should_emit_json};
-
-use crate::*;
+use crate::output::{self, outln, print_json_ok, should_emit_json};
+use crate::selector_arg;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_exec_cmd(

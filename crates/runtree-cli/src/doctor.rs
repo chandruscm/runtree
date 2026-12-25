@@ -24,9 +24,10 @@ use runtree_protocol::{
     RuntreeResult, WorktreeInfo, parse_duration_ms,
 };
 
-use crate::output::{outln, print_json_status, should_emit_json};
-
-use crate::*;
+use crate::cli_args::VERSION;
+use crate::output::{self, outln, print_json_status, should_emit_json};
+use crate::prompt_cmd::CommandContext;
+use crate::{init, selector_arg};
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

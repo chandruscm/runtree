@@ -35,16 +35,16 @@ use runtree_protocol::{
 };
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
-pub(crate) use crate::cli_args::{
-    Cli, Commands, DaemonCommands, InspectAction, TlsCommands, VERSION, WtCommands,
-};
-pub(crate) use crate::daemon_cmd::handle_daemon_cmd;
-pub(crate) use crate::doctor::{derive_link_origin, handle_doctor_cmd};
-pub(crate) use crate::exec::handle_exec_cmd;
+use crate::cli_args::VERSION;
+pub(crate) use crate::cli_args::{Cli, Commands};
+use crate::daemon_cmd::handle_daemon_cmd;
+use crate::doctor::handle_doctor_cmd;
+use crate::exec::handle_exec_cmd;
 use crate::output::{print_error, should_emit_json};
-pub(crate) use crate::prompt_cmd::{CommandContext, build_onboard_prompt, handle_prompt_cmd};
-pub(crate) use crate::status::{find_target_pane_id, handle_status_cmd, pick_observed_service};
-pub(crate) use crate::worktree::{handle_wt_cmd, task_phases, task_preview};
+use crate::prompt_cmd::{CommandContext, handle_prompt_cmd};
+pub(crate) use crate::status::find_target_pane_id;
+use crate::status::handle_status_cmd;
+use crate::worktree::handle_wt_cmd;
 
 pub(crate) struct RunContext<'a> {
     pub cwd: &'a Path,
@@ -60,6 +60,17 @@ pub(crate) struct RunContext<'a> {
     pub g_cfg: Option<&'a Path>,
     pub state_dir: Option<&'a Path>,
     pub select: Vec<String>,
+}
+
+impl RunContext<'_> {
+    pub(crate) fn commands(&self) -> CommandContext {
+        CommandContext::new(
+            self.cwd,
+            self.g_wt.map(|_| self.wt_path),
+            self.state_dir,
+            self.g_cfg,
+        )
+    }
 }
 
 fn main() -> StdExitCode {

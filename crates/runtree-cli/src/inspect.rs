@@ -7,41 +7,35 @@ use runtree_core::resolver::{EnvFilePreview, ResolveOptions};
 use runtree_core::worktrees::{HydrateOptions, hydrate_worktree};
 use runtree_protocol::{ExitCode, ResolvedDeployment, RuntreeError, RuntreeResult};
 
-use crate::output::{outln, print_json_ok, should_emit_json};
+use crate::output::{self, outln, print_json_ok, should_emit_json};
 
-use crate::*;
+use crate::cli_args::{Commands, InspectAction};
+use crate::worktree::{task_phases, task_preview};
+use crate::{RunContext, eval_env_commands_cli, init, target};
 
 pub(crate) async fn handle_explain_cmd(
     run: RunContext<'_>,
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
         select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Explain {
+    match cmd {
+        Commands::Explain {
             services,
             compact,
             verbose,
-        }) => {
+        } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
             let request = target::composition_request(&catalog, g_env, services, select)?;
@@ -237,28 +231,18 @@ pub(crate) async fn handle_inspect_cmd(
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
-        g_env,
-        g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
-        select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Inspect { action, compact }) => {
+    match cmd {
+        Commands::Inspect { action, compact } => {
             if let Some(InspectAction::Config {
                 paths: true,
                 compact: sub_compact,

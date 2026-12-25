@@ -271,38 +271,78 @@ impl WorkspaceApp {
                 }
             }
             ToolbarAction::Restart => {
-                let restart_info = self.selected_worktree().and_then(|wg| {
+                enum RestartAction {
+                    Changed,
+                    Confirm {
+                        plan: runtree_core::composition::Composition,
+                        svc_id: Option<String>,
+                        worktree_path: String,
+                    },
+                    Run {
+                        worktree: WorktreeInfo,
+                        env_name: String,
+                        svc_id: Option<String>,
+                        config: Box<RuntreeConfig>,
+                        config_path: PathBuf,
+                    },
+                }
+                let action = self.selected_worktree().and_then(|wg| {
                     let dep = wg.deployments.get(self.selected_dep_idx)?;
                     let loaded = self.configs.get(&wg.worktree.path)?;
-                    Some((
-                        wg.worktree.clone(),
-                        dep.env_name.clone(),
-                        dep.services
-                            .get(self.selected_svc_idx)
-                            .map(|s| s.id.clone()),
-                        loaded.config.clone(),
-                        loaded.config_path.clone(),
-                    ))
-                });
-                if let Some((worktree, env_name, svc_id, config, config_path)) = restart_info {
-                    let Ok(plan) = runtree_core::composition::catalog(&config).resolve(&env_name)
+                    let svc_id = dep
+                        .services
+                        .get(self.selected_svc_idx)
+                        .map(|s| s.id.clone());
+                    let Ok(plan) =
+                        runtree_core::composition::catalog(&loaded.config).resolve(&dep.env_name)
                     else {
+                        return Some(RestartAction::Changed);
+                    };
+                    if plan.protected.is_empty() {
+                        Some(RestartAction::Run {
+                            worktree: wg.worktree.clone(),
+                            env_name: dep.env_name.clone(),
+                            svc_id,
+                            config: Box::new(loaded.config.clone()),
+                            config_path: loaded.config_path.clone(),
+                        })
+                    } else {
+                        Some(RestartAction::Confirm {
+                            plan,
+                            svc_id,
+                            worktree_path: wg.worktree.path.clone(),
+                        })
+                    }
+                });
+                match action {
+                    Some(RestartAction::Changed) => {
                         self.status_message =
                             "Dependencies changed. Stop this run and start the new selection."
                                 .into();
-                        return;
-                    };
-                    if plan.protected.is_empty() {
-                        self.launch_restart(config, config_path, worktree, env_name, svc_id);
-                    } else {
+                    }
+                    Some(RestartAction::Confirm {
+                        plan,
+                        svc_id,
+                        worktree_path,
+                    }) => {
                         self.modal = ActiveModal::ConfirmEnv {
                             confirmation: Default::default(),
                             plan,
                             restart: Some(svc_id),
                             editor: None,
-                            worktree: worktree.path,
+                            worktree: worktree_path,
                         };
                     }
+                    Some(RestartAction::Run {
+                        worktree,
+                        env_name,
+                        svc_id,
+                        config,
+                        config_path,
+                    }) => {
+                        self.launch_restart(*config, config_path, worktree, env_name, svc_id);
+                    }
+                    None => {}
                 }
             }
             ToolbarAction::Task => {
@@ -318,31 +358,35 @@ impl WorkspaceApp {
                 };
             }
             ToolbarAction::AddSplit => {
-                let split_info = self.selected_worktree().and_then(|wg| {
+                let split_action = self.selected_worktree().and_then(|wg| {
                     let dep = wg.deployments.get(self.selected_dep_idx)?;
                     let loaded = self.configs.get(&wg.worktree.path)?;
                     let svc_st = dep.services.get(self.selected_svc_idx)?;
-                    Some((
-                        svc_st.origin,
+                    if svc_st.origin != runtree_protocol::ServiceOrigin::Runtree {
+                        return Some(Err(()));
+                    }
+                    Some(Ok((
                         svc_st.id.clone(),
                         svc_st.panes.len() + 1,
                         wg.worktree.clone(),
                         dep.env_name.clone(),
                         loaded.config.clone(),
-                    ))
+                    )))
                 });
-                if let Some((origin, svc_id, split_num, worktree, env_name, config)) = split_info {
-                    if origin != runtree_protocol::ServiceOrigin::Runtree {
+                match split_action {
+                    Some(Err(())) => {
                         self.status_message =
                             "Choose a service started by runtree to open a shell".into();
-                        return;
                     }
-                    self.launch_action(
-                        config,
-                        worktree,
-                        env_name,
-                        RunAction::Split(svc_id, split_num),
-                    );
+                    Some(Ok((svc_id, split_num, worktree, env_name, config))) => {
+                        self.launch_action(
+                            config,
+                            worktree,
+                            env_name,
+                            RunAction::Split(svc_id, split_num),
+                        );
+                    }
+                    None => {}
                 }
             }
             ToolbarAction::Zoom => {

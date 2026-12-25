@@ -19,5 +19,5 @@
 - [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes cleanly
 - [ ] `cargo test --locked --workspace` passes
-- [ ] Regenerated `schema/runtree.schema.json` and `schema/runtree.local.schema.json` (if `crates/runtree-protocol/src/config.rs` changed)
+- [ ] Regenerated `schema/runtree.schema.json` and `schema/runtree.local.schema.json` (if `crates/runtree-protocol/src/config.rs` or `crates/runtree-protocol/src/config/` changed)
 - [ ] Changes align with the design principles in `AGENTS.md`

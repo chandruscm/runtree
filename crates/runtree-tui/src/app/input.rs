@@ -472,24 +472,19 @@ impl WorkspaceApp {
                 }
             }
             ActiveModal::Compose(mut editor) => {
-                let Some((worktree, config, config_path)) =
-                    self.selected_worktree().and_then(|wg| {
-                        let loaded = self.configs.get(&wg.worktree.path)?;
-                        Some((
-                            wg.worktree.clone(),
-                            loaded.config.clone(),
-                            loaded.config_path.clone(),
-                        ))
-                    })
-                else {
-                    self.modal = ActiveModal::None;
-                    return;
+                let action = match self.selected_worktree().and_then(|wg| {
+                    let loaded = self.configs.get(&wg.worktree.path)?;
+                    Some((wg, loaded))
+                }) {
+                    Some((wg, loaded)) if editor.worktree == wg.worktree.slug => {
+                        editor.handle(key, &loaded.config, self.ctx.repo_root.as_ref())
+                    }
+                    _ => {
+                        self.modal = ActiveModal::None;
+                        return;
+                    }
                 };
-                if editor.worktree != worktree.slug {
-                    self.modal = ActiveModal::None;
-                    return;
-                }
-                match editor.handle(key, &config, self.ctx.repo_root.as_ref()) {
+                match action {
                     crate::composer::Action::Edit => {
                         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                             let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
@@ -499,6 +494,10 @@ impl WorkspaceApp {
                     }
                     crate::composer::Action::Cancel => self.modal = ActiveModal::None,
                     crate::composer::Action::SavePreset(name, plan) => {
+                        let Some(config) = self.loaded_config().map(|l| l.config.clone()) else {
+                            self.modal = ActiveModal::None;
+                            return;
+                        };
                         editor.set_message(format!("Saving preset `{name}`..."));
                         self.modal = ActiveModal::Compose(editor);
                         let repo_root = PathBuf::from(&self.ctx.repo_root);
@@ -530,15 +529,30 @@ impl WorkspaceApp {
                     crate::composer::Action::Start(plan) => {
                         if plan.protected.is_empty() {
                             self.modal = ActiveModal::None;
-                            self.launch_start(config, config_path, worktree, plan);
-                        } else {
+                            if let Some((worktree, config, config_path)) =
+                                self.selected_worktree().and_then(|wg| {
+                                    let loaded = self.configs.get(&wg.worktree.path)?;
+                                    Some((
+                                        wg.worktree.clone(),
+                                        loaded.config.clone(),
+                                        loaded.config_path.clone(),
+                                    ))
+                                })
+                            {
+                                self.launch_start(config, config_path, worktree, plan);
+                            }
+                        } else if let Some(worktree_path) =
+                            self.selected_worktree().map(|wg| wg.worktree.path.clone())
+                        {
                             self.modal = ActiveModal::ConfirmEnv {
                                 confirmation: Default::default(),
                                 plan,
                                 restart: None,
                                 editor: Some(Box::new(editor)),
-                                worktree: worktree.path,
+                                worktree: worktree_path,
                             };
+                        } else {
+                            self.modal = ActiveModal::None;
                         }
                     }
                 }
@@ -564,35 +578,41 @@ impl WorkspaceApp {
             } => match confirmation.handle(key) {
                 Some(true) => {
                     self.modal = ActiveModal::None;
-                    let confirm_info = self.selected_worktree().and_then(|wg| {
+                    let env_name = plan.key();
+                    let decision = self.selected_worktree().and_then(|wg| {
                         if wg.worktree.path != worktree {
                             return None;
                         }
                         let loaded = self.configs.get(&wg.worktree.path)?;
-                        Some((
-                            wg.worktree.clone(),
-                            loaded.config.clone(),
-                            loaded.config_path.clone(),
-                        ))
-                    });
-                    if let Some((wt, config, config_path)) = confirm_info {
-                        let env_name = plan.key();
-                        if !runtree_core::composition::catalog(&config)
+                        let valid = runtree_core::composition::catalog(&loaded.config)
                             .resolve(&env_name)
                             .is_ok_and(|latest| {
                                 latest.selections == plan.selections
                                     && latest.protected == plan.protected
-                            })
-                        {
+                            });
+                        if valid {
+                            Some(Ok((
+                                wg.worktree.clone(),
+                                loaded.config.clone(),
+                                loaded.config_path.clone(),
+                            )))
+                        } else {
+                            Some(Err(()))
+                        }
+                    });
+                    match decision {
+                        Some(Ok((wt, config, config_path))) => {
+                            if let Some(svc) = restart {
+                                self.launch_restart(config, config_path, wt, env_name, svc);
+                            } else {
+                                self.launch_start(config, config_path, wt, plan);
+                            }
+                        }
+                        Some(Err(())) => {
                             self.status_message =
                                 "Selection changed. Review the environments again.".into();
-                            return;
                         }
-                        if let Some(svc) = restart {
-                            self.launch_restart(config, config_path, wt, env_name, svc);
-                        } else {
-                            self.launch_start(config, config_path, wt, plan);
-                        }
+                        None => {}
                     }
                 }
                 Some(false) => self.modal = ActiveModal::None,
@@ -627,39 +647,67 @@ impl WorkspaceApp {
                 }
                 KeyCode::Enter => {
                     self.modal = ActiveModal::None;
-                    let task_info = task_ids.get(selected).and_then(|(task_id, _)| {
+                    enum TaskPickOutcome {
+                        ResolveErr(String),
+                        Confirm {
+                            task_id: String,
+                            protected: Vec<String>,
+                        },
+                        Run {
+                            task_id: String,
+                            worktree: runtree_protocol::WorktreeInfo,
+                            env_name: String,
+                            config: Box<RuntreeConfig>,
+                        },
+                    }
+                    let outcome = task_ids.get(selected).and_then(|(task_id, _)| {
                         let wg = self.selected_worktree()?;
                         let dep = wg.deployments.get(self.selected_dep_idx)?;
                         let loaded = self.configs.get(&wg.worktree.path)?;
-                        Some((
-                            task_id.clone(),
-                            wg.worktree.clone(),
-                            dep.env_name.clone(),
-                            loaded.config.clone(),
-                        ))
-                    });
-                    if let Some((task_id, worktree, env_name, config)) = task_info {
-                        let cat = runtree_core::composition::catalog(&config);
-                        match cat.resolve(&env_name) {
-                            Err(e) => self.status_message = e.message,
+                        let cat = runtree_core::composition::catalog(&loaded.config);
+                        match cat.resolve(&dep.env_name) {
+                            Err(e) => Some(TaskPickOutcome::ResolveErr(e.message)),
                             Ok(_) => {
-                                let protected = cat.task_protected(&env_name, &task_id);
+                                let protected = cat.task_protected(&dep.env_name, task_id);
                                 if !protected.is_empty() {
-                                    self.modal = ActiveModal::ConfirmTask {
-                                        confirmation: Default::default(),
-                                        task_id,
+                                    Some(TaskPickOutcome::Confirm {
+                                        task_id: task_id.clone(),
                                         protected,
-                                    };
+                                    })
                                 } else {
-                                    self.launch_action(
-                                        config,
-                                        worktree,
-                                        env_name,
-                                        RunAction::Task(task_id),
-                                    );
+                                    Some(TaskPickOutcome::Run {
+                                        task_id: task_id.clone(),
+                                        worktree: wg.worktree.clone(),
+                                        env_name: dep.env_name.clone(),
+                                        config: Box::new(loaded.config.clone()),
+                                    })
                                 }
                             }
                         }
+                    });
+                    match outcome {
+                        Some(TaskPickOutcome::ResolveErr(msg)) => self.status_message = msg,
+                        Some(TaskPickOutcome::Confirm { task_id, protected }) => {
+                            self.modal = ActiveModal::ConfirmTask {
+                                confirmation: Default::default(),
+                                task_id,
+                                protected,
+                            };
+                        }
+                        Some(TaskPickOutcome::Run {
+                            task_id,
+                            worktree,
+                            env_name,
+                            config,
+                        }) => {
+                            self.launch_action(
+                                *config,
+                                worktree,
+                                env_name,
+                                RunAction::Task(task_id),
+                            );
+                        }
+                        None => {}
                     }
                 }
                 _ => {}
@@ -681,28 +729,38 @@ impl WorkspaceApp {
             } => match confirmation.handle(key) {
                 Some(true) => {
                     self.modal = ActiveModal::None;
-                    let task_info = self.selected_worktree().and_then(|wg| {
+                    let decision = self.selected_worktree().and_then(|wg| {
                         let dep = wg.deployments.get(self.selected_dep_idx)?;
                         let loaded = self.configs.get(&wg.worktree.path)?;
-                        Some((
-                            wg.worktree.clone(),
-                            dep.env_name.clone(),
-                            loaded.config.clone(),
-                        ))
+                        if confirm_task_matches_protection(
+                            &loaded.config,
+                            &dep.env_name,
+                            &task_id,
+                            &protected,
+                        ) {
+                            Some(Ok((
+                                wg.worktree.clone(),
+                                dep.env_name.clone(),
+                                loaded.config.clone(),
+                            )))
+                        } else {
+                            Some(Err(()))
+                        }
                     });
-                    if let Some((worktree, env_name, config)) = task_info {
-                        if confirm_task_matches_protection(&config, &env_name, &task_id, &protected)
-                        {
+                    match decision {
+                        Some(Ok((worktree, env_name, config))) => {
                             self.launch_action(
                                 config,
                                 worktree,
                                 env_name,
                                 RunAction::Task(task_id),
                             );
-                        } else {
+                        }
+                        Some(Err(())) => {
                             self.status_message =
                                 "Selection changed. Review the environments again.".into();
                         }
+                        None => {}
                     }
                 }
                 Some(false) => {

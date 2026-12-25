@@ -17,35 +17,33 @@ use runtree_tui::{TuiLaunchOptions, run_tui};
 use crate::attach_raw::attach_pane_raw;
 use crate::output::{outln, print_json_ok, should_emit_json};
 
-use crate::*;
+use crate::cli_args::Commands;
+use crate::doctor::derive_link_origin;
+use crate::status::{find_target_pane_id, pick_observed_service};
+use crate::{
+    RunContext, is_tty_interactive, logs, pick_service_interactively, prompts, selector_arg,
+    target, traffic,
+};
 
 pub(crate) async fn handle_observe_cmd(
     run: RunContext<'_>,
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
     let RunContext {
-        cwd,
         ctx,
         wt,
         wt_path,
         repo_root,
-        g_wt,
         g_env,
         g_id,
         g_json,
         g_quiet,
         g_cfg,
-        state_dir,
-        select,
+        ..
     } = run;
-    let commands = || CommandContext::new(cwd, g_wt.map(|_| wt_path), state_dir, g_cfg);
-    let _ = (
-        cwd, ctx, wt, wt_path, repo_root, g_wt, g_env, g_id, g_json, g_quiet, g_cfg, state_dir,
-        &select, &commands,
-    );
 
-    match Some(cmd) {
-        Some(Commands::Logs {
+    match cmd {
+        Commands::Logs {
             action,
             services,
             summary,
@@ -81,7 +79,7 @@ pub(crate) async fn handle_observe_cmd(
             plain,
             pane,
             compact,
-        }) => {
+        } => {
             let active_run = if g_id.is_some() && g_env.is_none() {
                 None
             } else {
@@ -169,7 +167,7 @@ pub(crate) async fn handle_observe_cmd(
             )
             .await
         }
-        Some(Commands::Traffic {
+        Commands::Traffic {
             service,
             status,
             errors,
@@ -182,7 +180,7 @@ pub(crate) async fn handle_observe_cmd(
             limit,
             follow,
             compact,
-        }) => {
+        } => {
             let active_run = if g_id.is_some() && g_env.is_none() {
                 None
             } else {
@@ -220,7 +218,7 @@ pub(crate) async fn handle_observe_cmd(
             };
             traffic::handle_traffic_cmd(active_run.as_ref(), opts).await
         }
-        Some(Commands::Attach { service, pane, raw }) => {
+        Commands::Attach { service, pane, raw } => {
             let run = target::pane_run(ctx, wt, g_cfg, g_env).await?;
             let Some(svc_id) = pick_observed_service(
                 &run,
@@ -248,10 +246,10 @@ pub(crate) async fn handle_observe_cmd(
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Shell {
+        Commands::Shell {
             service,
             configured,
-        }) => {
+        } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
@@ -303,7 +301,7 @@ pub(crate) async fn handle_observe_cmd(
                 ExitCode::GeneralError
             })
         }
-        Some(Commands::Open { target, list }) => {
+        Commands::Open { target, list } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
@@ -463,7 +461,7 @@ pub(crate) async fn handle_observe_cmd(
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Url { target }) => {
+        Commands::Url { target } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
@@ -575,14 +573,14 @@ pub(crate) async fn handle_observe_cmd(
             }
             Ok(ExitCode::Ok)
         }
-        Some(Commands::Env {
+        Commands::Env {
             service,
             explain,
             configured,
             format,
             reveal,
             refresh_env,
-        }) => {
+        } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
