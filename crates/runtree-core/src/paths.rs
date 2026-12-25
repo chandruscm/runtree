@@ -588,18 +588,61 @@ pub(crate) fn check_personal_path(path: &Path) -> RuntreeResult<()> {
     Ok(())
 }
 
+fn current_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    dirs::home_dir()
+}
+
+fn prefer_yaml_or_yml(dir: &Path, stem: &str) -> PathBuf {
+    let yaml = dir.join(format!("{stem}.yaml"));
+    let yml = dir.join(format!("{stem}.yml"));
+    let yaml_missing = matches!(
+        fs::symlink_metadata(&yaml),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    let yml_present = !matches!(
+        fs::symlink_metadata(&yml),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if yaml_missing && yml_present {
+        yml
+    } else {
+        yaml
+    }
+}
+
+/// Returns the system-wide machine configuration path (`/etc/runtree/config.yaml`,
+/// falling back to `/etc/runtree/config.yml` when `.yaml` is absent and `.yml` exists).
+pub fn system_machine_config_path() -> PathBuf {
+    prefer_yaml_or_yml(Path::new("/etc/runtree"), "config")
+}
+
+/// Returns the user-wide machine configuration path (`$HOME/.runtree/config.yaml`,
+/// falling back to `.yml` when `.yaml` is absent and `.yml` exists).
+///
+/// Intentionally independent of `RUNTREE_HOME`, `RUNTREE_DAEMON_SOCKET`, and `--state-dir`.
+pub fn user_machine_config_path() -> Option<PathBuf> {
+    let home = current_home_dir()?;
+    Some(prefer_yaml_or_yml(&home.join(".runtree"), "config"))
+}
+
 /// Expands a leading `~` or `~/...` against the current user's home directory.
 /// Leaves non-tilde paths untouched.
 pub fn expand_tilde_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "~" {
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = current_home_dir() {
             return home.to_string_lossy().to_string();
         }
         return trimmed.to_string();
     }
     if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = current_home_dir()
     {
         return home.join(rest).to_string_lossy().to_string();
     }
@@ -668,5 +711,38 @@ mod tests {
             true,
         );
         assert!(wsl_xdg.starts_with("/tmp/rt-1000"));
+    }
+
+    #[test]
+    fn machine_config_paths_prefer_yaml_fallback_to_yml_and_ignore_state_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join(".runtree");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Neither exists -> defaults to `.yaml`
+        assert_eq!(
+            prefer_yaml_or_yml(&cfg_dir, "config"),
+            cfg_dir.join("config.yaml")
+        );
+        // Only `.yml` exists -> selects `.yml`
+        fs::write(cfg_dir.join("config.yml"), "{}\n").unwrap();
+        assert_eq!(
+            prefer_yaml_or_yml(&cfg_dir, "config"),
+            cfg_dir.join("config.yml")
+        );
+        // Both exist -> `.yaml` wins
+        fs::write(cfg_dir.join("config.yaml"), "{}\n").unwrap();
+        assert_eq!(
+            prefer_yaml_or_yml(&cfg_dir, "config"),
+            cfg_dir.join("config.yaml")
+        );
+
+        // `user_machine_config_path()` is intentionally independent of `with_test_home` / `RUNTREE_HOME`
+        let custom_state = dir.path().join("custom-state");
+        let outside = user_machine_config_path();
+        with_test_home(&custom_state, || {
+            assert_eq!(runtree_home_dir().unwrap(), custom_state);
+            assert_eq!(user_machine_config_path(), outside);
+        });
     }
 }

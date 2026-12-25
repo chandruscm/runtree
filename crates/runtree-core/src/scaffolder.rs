@@ -59,7 +59,7 @@ impl InitPlan {
             Template::Starter(name) => render_starter_yaml(name),
             Template::Overlay => String::new(),
         };
-        let mut removed_grant = false;
+        let removed_grant = false;
         let content = if let Some(mode) = mode {
             let description = match mode {
                 ConfigMode::Fallback => {
@@ -101,13 +101,6 @@ impl InitPlan {
                     )
                 })?;
                 object.insert("configMode".into(), mode.name().into());
-                // A repository cannot authorize native links, even indirectly
-                // through a copy into the user's trusted config directory.
-                removed_grant = object
-                    .get_mut("open")
-                    .and_then(serde_json::Value::as_object_mut)
-                    .and_then(|open| open.remove("trustedSchemes"))
-                    .is_some();
                 if crate::config::parse_yaml(&document).ok().as_ref() != Some(&expected) {
                     document = serde_yaml_ng::to_string(&expected).map_err(|_| {
                         RuntreeError::new(

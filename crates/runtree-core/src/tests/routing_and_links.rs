@@ -243,12 +243,41 @@ fn validates_opener_uri_allowlist() {
 fn only_personal_layers_authorize_custom_link_schemes() {
     let repo = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
+    let repo_file = repo.path().join("runtree.yaml");
+    // Committed repo config must reject `open:` outright as CONFIG_INVALID.
     fs::write(
-        repo.path().join("runtree.yaml"),
+        &repo_file,
         r#"
 version: 1
 project: links
 open: { trustedSchemes: [committed] }
+services:
+  worker:
+    environments:
+      local:
+        command: sleep
+presets:
+  local:
+    worker: local
+defaultPreset: local
+"#,
+    )
+    .unwrap();
+    paths::with_test_home(home.path(), || {
+        assert_eq!(
+            config::load_config(repo.path(), repo.path(), None)
+                .unwrap_err()
+                .code,
+            "CONFIG_INVALID"
+        );
+    });
+
+    // Valid committed repo config without `open:` plus ignored in-checkout `runtree.local.yaml`.
+    fs::write(
+        &repo_file,
+        r#"
+version: 1
+project: links
 services:
   worker:
     environments:
@@ -315,11 +344,6 @@ fn only_personal_layers_authorize_linux_link_apps() {
         r#"
 version: 1
 project: link-apps
-open:
-  schemes:
-    https: ./repo-script.sh
-  apps:
-    ExternalClient: ./repo-script.sh
 services:
   worker:
     environments:
@@ -827,7 +851,6 @@ defaultPreset: local
         trusted_schemes: vec!["redis".into()],
         schemes: std::collections::BTreeMap::from([("redis".into(), "none".into())]),
         apps: std::collections::BTreeMap::from([("TablePlus".into(), "DBeaver".into())]),
-        ..Default::default()
     };
     assert_eq!(
         opener::resolve_preferred_app(

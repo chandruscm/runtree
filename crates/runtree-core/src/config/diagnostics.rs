@@ -3,7 +3,32 @@ use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-static SCHEMA: LazyLock<Value> = LazyLock::new(runtree_protocol::build_runtree_json_schema);
+static REPO_SCHEMA: LazyLock<Value> = LazyLock::new(runtree_protocol::build_runtree_json_schema);
+static MERGED_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+    let mut schema = runtree_protocol::build_runtree_json_schema();
+    let personal = runtree_protocol::build_personal_json_schema();
+    if let (Some(dst_props), Some(src_props)) = (
+        schema["properties"].as_object_mut(),
+        personal["properties"].as_object(),
+    ) {
+        for key in ["open", "proxy"] {
+            if let Some(prop) = src_props.get(key) {
+                dst_props.insert(key.to_string(), prop.clone());
+            }
+        }
+    }
+    if let (Some(dst_defs), Some(src_defs)) = (
+        schema["$defs"].as_object_mut(),
+        personal["$defs"].as_object(),
+    ) {
+        for key in ["OpenPreferencesConfig", "ProxyConfig"] {
+            if let Some(def) = src_defs.get(key) {
+                dst_defs.insert(key.to_string(), def.clone());
+            }
+        }
+    }
+    schema
+});
 const MAX_ERRORS: usize = 16;
 
 fn parse_annotated_path(lookup: &str) -> Vec<PathSegment> {
@@ -113,15 +138,20 @@ fn kind(value: &Value) -> &'static str {
 
 // Schemars emits disjoint shapes for untagged configuration variants, plus
 // oneOf string constants for enums with per-variant documentation.
-fn variants<'a>(schema: &'a Value, def: &'a str, out: &mut Vec<(&'a Value, &'a str)>) {
+fn variants<'a>(
+    root_schema: &'a Value,
+    schema: &'a Value,
+    def: &'a str,
+    out: &mut Vec<(&'a Value, &'a str)>,
+) {
     if let Some(name) = schema["$ref"]
         .as_str()
         .and_then(|r| r.strip_prefix("#/$defs/"))
     {
-        variants(&SCHEMA["$defs"][name], name, out);
+        variants(root_schema, &root_schema["$defs"][name], name, out);
     } else if let Some(items) = schema["anyOf"].as_array() {
         for item in items {
-            variants(item, def, out);
+            variants(root_schema, item, def, out);
         }
     } else {
         out.push((schema, def));
@@ -202,6 +232,7 @@ struct IssueRecord {
 }
 
 struct Diagnostics<'a> {
+    root_schema: &'a Value,
     sources: &'a [Source],
     path: Vec<PathSegment>,
     issues: Vec<IssueRecord>,
@@ -284,11 +315,7 @@ impl Diagnostics<'_> {
         }
         details["path"] = json!(path);
         details["definition"] = json!(def);
-        let docs = if def == "PersonalRuntime" {
-            "Use runtime.allowExternalReuse: true or false in personal preferences.".into()
-        } else {
-            format!("See `runtree docs --schema {def} --fields-only`.")
-        };
+        let docs = format!("See `runtree docs --schema {def} --fields-only`.");
         let full_hint = format!("{hint} {docs}");
         self.issues.push(IssueRecord {
             file,
@@ -317,7 +344,7 @@ impl Diagnostics<'_> {
                 "Set route.protocol on a direct route or routing.https for the project.".into()
             }
             ("ServiceConfig", _)
-                if SCHEMA["$defs"]["EnvironmentConfig"]["properties"]
+                if self.root_schema["$defs"]["EnvironmentConfig"]["properties"]
                     .get(key)
                     .is_some() =>
             {
@@ -384,7 +411,7 @@ impl Diagnostics<'_> {
             return;
         }
         let mut choices = Vec::new();
-        variants(schema, parent, &mut choices);
+        variants(self.root_schema, schema, parent, &mut choices);
         let actual = kind(value);
         let Some((schema, def)) = choices
             .iter()
@@ -580,28 +607,25 @@ impl Diagnostics<'_> {
     }
 }
 
-pub(super) fn check(raw: &Value, sources: &[Source], complete: bool) -> RuntreeResult<()> {
+pub(super) fn check(
+    raw: &Value,
+    sources: &[Source],
+    complete: bool,
+    allow_personal_prefs: bool,
+) -> RuntreeResult<()> {
+    let root_schema: &Value = if allow_personal_prefs {
+        &MERGED_SCHEMA
+    } else {
+        &REPO_SCHEMA
+    };
     let mut diagnostics = Diagnostics {
+        root_schema,
         sources,
         complete,
         path: vec![],
         issues: vec![],
     };
-    diagnostics.visit(raw, &SCHEMA, "RuntreeConfig", LiteralMode::None);
-    diagnostics.finish()
-}
-
-pub(super) fn check_runtime(raw: &Value, source: &Source) -> RuntreeResult<()> {
-    let mut diagnostics = Diagnostics {
-        sources: std::slice::from_ref(source),
-        complete: true,
-        path: vec![PathSegment::Key("runtime".into())],
-        issues: vec![],
-    };
-    diagnostics.visit(raw, &json!({
-        "type":"object", "additionalProperties":false,
-        "properties":{"allowExternalReuse":{"type":"boolean"}}, "required":["allowExternalReuse"]
-    }), "PersonalRuntime", LiteralMode::None);
+    diagnostics.visit(raw, root_schema, "RuntreeConfig", LiteralMode::None);
     diagnostics.finish()
 }
 
@@ -611,17 +635,18 @@ mod tests {
 
     #[test]
     fn every_fixed_object_rejects_an_extra_key() {
-        for (def, schema) in SCHEMA["$defs"]
+        for (def, schema) in REPO_SCHEMA["$defs"]
             .as_object()
             .unwrap()
             .iter()
             .map(|(n, s)| (n.as_str(), s))
-            .chain([("RuntreeConfig", &*SCHEMA)])
+            .chain([("RuntreeConfig", &*REPO_SCHEMA)])
         {
             if !schema["properties"].is_object() {
                 continue;
             }
             let mut diagnostics = Diagnostics {
+                root_schema: &REPO_SCHEMA,
                 sources: &[],
                 complete: false,
                 path: vec![],
@@ -649,7 +674,7 @@ mod tests {
             "exports":{"data":payload}, "exportsPatch":{"data":payload},
             "verify":{"probe":{"body":payload,"json":{"x":payload},"headers":{"X-Flag":"true"}}}
         }}}}});
-        check(&raw, &[], false).unwrap();
+        check(&raw, &[], false, false).unwrap();
     }
 
     #[test]
@@ -675,7 +700,7 @@ mod tests {
                 }
             }
         });
-        check(&valid, &[], true).unwrap();
+        check(&valid, &[], true, false).unwrap();
 
         let invalid = json!({
             "version": 1,
@@ -698,7 +723,7 @@ mod tests {
                 }
             }
         });
-        let err = check(&invalid, &[], true).unwrap_err();
+        let err = check(&invalid, &[], true, false).unwrap_err();
         assert_eq!(err.code, "TEMPLATE_NOT_SUPPORTED");
         let issues = err.details.as_ref().unwrap()["issues"].as_array().unwrap();
         assert_eq!(issues.len(), 4, "{issues:?}");
@@ -719,7 +744,7 @@ mod tests {
                 }
             }
         });
-        let err = check(&numeric_key, &[], true).unwrap_err();
+        let err = check(&numeric_key, &[], true, false).unwrap_err();
         assert_eq!(
             err.details.as_ref().unwrap()["path"],
             "services.2025.environments.local.unknownField"
@@ -750,7 +775,7 @@ mod tests {
                 }
             }
         });
-        let err = check(&bad, &[], true).unwrap_err();
+        let err = check(&bad, &[], true, false).unwrap_err();
         assert_eq!(err.code, "TEMPLATE_NOT_SUPPORTED");
         let issues = err.details.as_ref().unwrap()["issues"].as_array().unwrap();
         assert_eq!(issues.len(), 3, "{issues:?}");
@@ -774,7 +799,7 @@ mod tests {
                 "app": { "environments": { "local": { "command": "./run" } } }
             }
         });
-        check(&valid_root_x, &[], true).unwrap();
+        check(&valid_root_x, &[], true, false).unwrap();
 
         let nested_x = json!({
             "version": 1,
@@ -787,7 +812,7 @@ mod tests {
                 }
             }
         });
-        let nested_err = check(&nested_x, &[], true).unwrap_err();
+        let nested_err = check(&nested_x, &[], true, false).unwrap_err();
         assert_eq!(nested_err.code, "CONFIG_UNKNOWN_FIELD");
 
         let array_maps = json!({
@@ -805,7 +830,7 @@ mod tests {
                 }
             }
         });
-        let map_err = check(&array_maps, &[], true).unwrap_err();
+        let map_err = check(&array_maps, &[], true, false).unwrap_err();
         let issues = map_err.details.as_ref().unwrap()["issues"]
             .as_array()
             .unwrap();

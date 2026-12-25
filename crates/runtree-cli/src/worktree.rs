@@ -11,7 +11,7 @@ use runtree_core::state::{
 };
 use runtree_core::worktree_state::{list_worktree_states_for_repo, remove_worktree_state};
 use runtree_core::worktrees::{
-    HydrateOptions, HydrateStepFilter, create_worktree, hydrate_worktree,
+    HydrateOptions, HydrateStepFilter, create_worktree_with_machine_base_dir, hydrate_worktree,
     inspect_worktree_activity_age_secs, inspect_worktree_git_cleanliness, prune_git_worktrees,
     remove_worktree, resolve_worktree, run_post_remove_hooks,
 };
@@ -405,13 +405,14 @@ pub(crate) async fn handle_wt_cmd(
         } => {
             require_unrestricted_git("new")?;
             let loaded = load_config(&wt_path, &repo_root, explicit_cfg)?;
-            let created = create_worktree(
+            let created = create_worktree_with_machine_base_dir(
                 ctx,
                 &loaded.config,
                 Some(&loaded.config_path),
                 &branch,
                 from.as_deref(),
                 base_dir.as_deref(),
+                loaded.machine.worktree_base_dir.as_deref(),
             )?;
             if should_emit_json(json_flag) {
                 print_json_ok(

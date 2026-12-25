@@ -9,7 +9,12 @@ use std::sync::LazyLock;
 use runtree_protocol::{ExitCode, RuntreeConfig, RuntreeError, RuntreeResult, is_valid_env_key};
 
 mod discovery;
-pub use discovery::{ConfigInspection, ConfigPaths, ConfigReport, ConfigSelection, ConfigSources};
+pub use discovery::{
+    ConfigInspection, ConfigPaths, ConfigReport, ConfigSelection, ConfigSources,
+    MachineConfigReport,
+};
+pub mod machine;
+pub use machine::{EffectiveMachineConfig, load_machine_config, load_machine_config_from};
 pub use runtree_protocol::ConfigMode;
 mod diagnostics;
 mod source;
@@ -31,6 +36,7 @@ static HARDCODED_HOST_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: RuntreeConfig,
+    pub machine: EffectiveMachineConfig,
     personal_presets: Vec<String>,
     pub config_path: PathBuf,
     pub selection: ConfigSelection,
@@ -530,10 +536,7 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
 struct Layers {
     sources: Vec<Source>,
     grants: Vec<String>,
-    personal_open_schemes: BTreeMap<String, String>,
-    personal_open_apps: Vec<String>,
     warnings: Vec<String>,
-    deny_external: bool,
 }
 
 impl Layers {
@@ -544,73 +547,160 @@ impl Layers {
     ) -> RuntreeResult<Value> {
         let current = std::slice::from_ref(&source);
         let path = &source.file;
-        if raw.get("configMode").is_some() {
+        let is_personal = personal_roots.is_some();
+
+        if !is_personal && raw.get("configMode").is_some() {
             let err = RuntreeError::new(
                 "CONFIG_INVALID",
-                "configMode is only allowed in a personal config",
+                "`configMode` is only allowed in a personal config",
                 ExitCode::InvalidArgs,
             )
             .with_detail("field", "configMode".into())
-            .with_hint("Remove configMode from the repository file. Run `runtree inspect config --paths` for the personal path.");
+            .with_hint("Remove `configMode` from the repository file. Run `runtree inspect config --paths` for the personal path.");
             return Err(diagnostics::annotate(err, current));
         }
-        if personal_roots.is_some()
-            && let Some(runtime) = raw.as_object_mut().and_then(|obj| obj.remove("runtime"))
-        {
-            diagnostics::check_runtime(&runtime, &source)?;
-            // A personal prohibition is a ceiling, independent of layer order.
-            self.deny_external |= runtime["allowExternalReuse"] == false;
+        for key in ["policy", "limits", "runtime"] {
+            if raw.get(key).is_some() {
+                let target_label = if is_personal {
+                    "personal `runtree.local.yaml`"
+                } else {
+                    "repository `runtree.yaml`"
+                };
+                let err = RuntreeError::new(
+                    "CONFIG_INVALID",
+                    format!("`{key}` is a machine-only setting and is not allowed in {target_label}"),
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", key.into())
+                .with_hint(format!(
+                    "Move `{key}` to your machine config (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`)."
+                ));
+                return Err(diagnostics::annotate(err, current));
+            }
         }
-        diagnostics::check(&raw, current, false)?;
+        if raw
+            .get("worktree")
+            .and_then(Value::as_object)
+            .is_some_and(|wt| wt.contains_key("baseDir"))
+        {
+            let target_label = if is_personal {
+                "personal `runtree.local.yaml`"
+            } else {
+                "repository `runtree.yaml`"
+            };
+            let err = RuntreeError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "`worktree.baseDir` is a machine-only setting and is not allowed in {target_label}"
+                ),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "worktree.baseDir".into())
+            .with_hint("Move `worktree.baseDir` to `~/.runtree/config.yaml` (or pass `--base-dir` to `runtree wt new`).");
+            return Err(diagnostics::annotate(err, current));
+        }
+        if !is_personal {
+            for key in ["open", "proxy"] {
+                if raw.get(key).is_some() {
+                    let err = RuntreeError::new(
+                        "CONFIG_INVALID",
+                        format!(
+                            "`{key}` is a user preference and is not allowed in repository `runtree.yaml`"
+                        ),
+                        ExitCode::InvalidArgs,
+                    )
+                    .with_detail("field", key.into())
+                    .with_hint(format!(
+                        "Move `{key}` to `~/.runtree/config.yaml` (machine-wide) or your personal `runtree.local.yaml` (`runtree inspect config --paths`)."
+                    ));
+                    return Err(diagnostics::annotate(err, current));
+                }
+            }
+        }
+
+        diagnostics::check(&raw, current, false, is_personal)?;
         // Strip top-level `x-*` YAML extension keys after anchor expansion and validation so
         // repo and personal layers can each define local anchors without colliding or leaking.
         if let Some(obj) = raw.as_object_mut() {
             obj.retain(|k, _| !k.starts_with("x-"));
         }
-        let personal = personal_roots
+        let personal_out_of_tree = personal_roots
             .is_some_and(|roots| crate::paths::check_outside_checkouts(path, roots).is_ok());
-        if let Some(open) = raw.get_mut("open").and_then(Value::as_object_mut) {
-            if personal {
-                if let Some(schemes) = open.get("schemes").and_then(Value::as_object) {
-                    for (k, v) in schemes {
-                        if let Some(app) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            self.personal_open_schemes
-                                .insert(k.trim().to_ascii_lowercase(), app.to_string());
-                        }
-                    }
-                }
-                if let Some(apps) = open.get("apps").and_then(Value::as_object) {
-                    for v in apps.values() {
-                        if let Some(app) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                            && !self
-                                .personal_open_apps
-                                .iter()
-                                .any(|existing| existing == app)
-                        {
-                            self.personal_open_apps.push(app.to_string());
-                        }
-                    }
-                }
-            }
-            if let Some(value) = open.remove("trustedSchemes") {
-                if personal {
-                    self.grants = serde_json::from_value(value).map_err(|_| {
-                        RuntreeError::new(
-                            "CONFIG_INVALID",
-                            "Expected a list in open.trustedSchemes",
-                            ExitCode::InvalidArgs,
-                        )
-                    })?;
-                } else {
-                    self.warnings.push(format!(
-                        "Ignored open.trustedSchemes in {}. Only out-of-tree personal preferences can authorize URI schemes.",
-                        path.display()
-                    ));
-                }
+        if let Some(open) = raw.get_mut("open").and_then(Value::as_object_mut)
+            && let Some(value) = open.remove("trustedSchemes")
+        {
+            if personal_out_of_tree {
+                self.grants = serde_json::from_value(value).map_err(|_| {
+                    RuntreeError::new(
+                        "CONFIG_INVALID",
+                        "Expected a list in open.trustedSchemes",
+                        ExitCode::InvalidArgs,
+                    )
+                })?;
+            } else {
+                self.warnings.push(format!(
+                    "Ignored open.trustedSchemes in {}. Only out-of-tree personal or machine preferences can authorize URI schemes.",
+                    path.display()
+                ));
             }
         }
         self.sources.push(source);
         Ok(raw)
+    }
+}
+
+fn apply_machine_routing_defaults(
+    raw: &mut Value,
+    defaults: &runtree_protocol::MachineRoutingDefaults,
+) {
+    let has_any = defaults.tld.is_some()
+        || defaults.port.is_some()
+        || defaults.bind.is_some()
+        || (defaults.cert.is_some() && defaults.key.is_some());
+    if !has_any {
+        return;
+    }
+    let Some(root) = raw.as_object_mut() else {
+        return;
+    };
+    if let Some(existing) = root.get("routing") {
+        let Some(routing_obj) = existing.as_object() else {
+            return;
+        };
+        if routing_obj
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("direct"))
+        {
+            return;
+        }
+    } else {
+        root.insert("routing".into(), serde_json::json!({}));
+    }
+    let Some(routing) = root.get_mut("routing").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if !routing.contains_key("tld")
+        && let Some(ref tld) = defaults.tld
+    {
+        routing.insert("tld".into(), Value::String(tld.clone()));
+    }
+    if !routing.contains_key("port")
+        && let Some(port) = defaults.port
+    {
+        routing.insert("port".into(), Value::from(port));
+    }
+    if !routing.contains_key("bind")
+        && let Some(ref bind) = defaults.bind
+    {
+        routing.insert("bind".into(), Value::String(bind.clone()));
+    }
+    if !routing.contains_key("cert")
+        && !routing.contains_key("key")
+        && let (Some(cert), Some(key)) = (&defaults.cert, &defaults.key)
+    {
+        routing.insert("cert".into(), Value::String(cert.clone()));
+        routing.insert("key".into(), Value::String(key.clone()));
     }
 }
 
@@ -632,6 +722,7 @@ fn load_selected(
     selection: ConfigSelection,
     personal: Option<(Value, Source)>,
 ) -> RuntreeResult<LoadedConfig> {
+    let machine = machine::load_machine_config()?;
     let config_path = selection.primary_path()?.to_path_buf();
     let mut layers = Layers::default();
     let mut raw = serde_json::json!({});
@@ -653,13 +744,13 @@ fn load_selected(
     let Layers {
         sources,
         grants,
-        personal_open_schemes: _,
-        personal_open_apps: _,
         warnings: mut user_config_warnings,
-        deny_external,
     } = layers;
+    user_config_warnings.extend(machine.warnings.clone());
+    apply_machine_routing_defaults(&mut raw, &machine.routing);
+
     let mut config = RuntreeConfig::deserialize(&raw).map_err(|_| {
-        if let Err(error) = diagnostics::check(&raw, &sources, true) {
+        if let Err(error) = diagnostics::check(&raw, &sources, true, true) {
             return error;
         }
         RuntreeError::new(
@@ -675,6 +766,10 @@ fn load_selected(
             .open
             .get_or_insert_with(Default::default)
             .trusted_schemes = grants;
+    }
+    config.open = machine::merge_open_preferences(machine.open.clone(), config.open.take());
+    if config.proxy.is_none() {
+        config.proxy = machine.proxy.clone();
     }
     config
         .validate()
@@ -723,9 +818,6 @@ fn load_selected(
     // A personal preset is a selection snapshot, never a configuration overlay.
     // A branch may not contain the same services as the checkout where it was saved.
     let mut personal_presets = Vec::new();
-    if selection.explicit.is_none() {
-        user_config_warnings.extend(selection.paths.migration_warning(worktree_dir, repo_root));
-    }
     if selection.explicit.is_none()
         && let Some(personal_dir) = selection.paths.personal.parent()
         && let Ok(entries) = fs::read_dir(personal_dir.join("presets"))
@@ -758,7 +850,7 @@ fn load_selected(
             }
         }
     }
-    if deny_external {
+    if !machine.allow_external_reuse {
         for service in config.services.values_mut() {
             for env in service.environments.values_mut() {
                 env.detect = None;
@@ -768,6 +860,7 @@ fn load_selected(
 
     Ok(LoadedConfig {
         config,
+        machine,
         personal_presets,
         config_path,
         selection,
@@ -1153,17 +1246,22 @@ mod tests {
             .unwrap();
             let prefs = crate::paths::personal_config_path(dir.path()).unwrap();
             fs::create_dir_all(prefs.parent().unwrap()).unwrap();
-            for (yaml, path) in [
+            for (yaml, expected_code, path) in [
                 (
-                    "runtime: {allowExternalReus: false}",
-                    "runtime.allowExternalReus",
+                    "runtime: {allowExternalReuse: false}",
+                    "CONFIG_INVALID",
+                    "runtime",
                 ),
-                ("routing: {htps: true}", "routing.htps"),
-                ("routng: {}", "routng"),
+                (
+                    "routing: {htps: true}",
+                    "CONFIG_UNKNOWN_FIELD",
+                    "routing.htps",
+                ),
+                ("routng: {}", "CONFIG_UNKNOWN_FIELD", "routng"),
             ] {
                 fs::write(&prefs, format!("configMode: merge\n{yaml}")).unwrap();
                 let err = load().unwrap_err();
-                assert_eq!(err.code, "CONFIG_UNKNOWN_FIELD");
+                assert_eq!(err.code, expected_code);
                 let details = err.details.unwrap();
                 assert_eq!(details["path"], path);
                 assert_eq!(details["file"], serde_json::json!(prefs));

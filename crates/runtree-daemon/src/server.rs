@@ -1,6 +1,6 @@
 use nix::fcntl::{Flock, FlockArg};
 use runtree_core::timestamp::{now_utc_ms, now_utc_rfc3339, parse_rfc3339_ms};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -24,13 +24,13 @@ use runtree_core::paths::{
     remove_scratch_dir_if_exists, runs_scratch_root, runtree_home_dir,
 };
 use runtree_core::state::{
-    load_shared_state, release_all_shared_owners_for_worktree, release_worktree_slot,
-    shared_service_key,
+    load_shared_state, release_all_shared_owners_for_worktree, release_shared_owner,
+    release_worktree_slot, shared_service_key,
 };
 use runtree_core::worktree_state::{load_worktree_state, remove_worktree_state};
 use runtree_protocol::{
     DaemonInfo, ExitCode, RpcMethod, RpcPushEvent, RpcRequest, RpcResponse, RpcResultData,
-    RuntreeError, RuntreeResult, ServerFrame, ServiceScope,
+    RuntreeError, RuntreeResult, ServerFrame, ServiceOrigin, ServiceScope, StopServiceRequest,
 };
 
 use crate::observation::{
@@ -299,6 +299,9 @@ struct DaemonCtx {
     workers: Mutex<crate::triggers::Workers>,
     runs: Mutex<BTreeMap<runtree_protocol::DeploymentKey, runtree_protocol::RunRecord>>,
     pending_starts: Mutex<BTreeMap<runtree_protocol::DeploymentKey, PendingStartEntry>>,
+    run_last_activity: Mutex<BTreeMap<runtree_protocol::DeploymentKey, Instant>>,
+    idle_stopping_runs: Mutex<BTreeSet<runtree_protocol::DeploymentKey>>,
+    next_conn_id: Arc<AtomicU64>,
     next_start_token: AtomicU64,
     version: String,
     socket_path: PathBuf,
@@ -316,6 +319,7 @@ struct DaemonCtx {
     shutdown_tx: watch::Sender<bool>,
     teardown_done_rx: watch::Receiver<bool>,
     active_connections: AtomicUsize,
+    active_stream_watchers: AtomicUsize,
     last_activity: Mutex<Instant>,
 }
 
@@ -329,6 +333,101 @@ impl DaemonCtx {
         if let Ok(mut g) = self.last_activity.lock() {
             *g = Instant::now();
         }
+    }
+
+    fn touch_run_activity(&self, key: &runtree_protocol::DeploymentKey) {
+        self.run_last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Instant::now());
+    }
+
+    fn touch_all_runs_activity(&self) {
+        let keys: Vec<runtree_protocol::DeploymentKey> = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut activity = self
+            .run_last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            activity.insert(key, now);
+        }
+    }
+
+    fn touch_run_by_pane_id(&self, pane_id: &str) {
+        let Some(pane) = self
+            .pty
+            .list_panes()
+            .into_iter()
+            .find(|p| p.pane_id == pane_id)
+        else {
+            return;
+        };
+        let pane_key = pane.deployment_key();
+        let matching_keys: Vec<runtree_protocol::DeploymentKey> = {
+            let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            runs.values()
+                .filter(|run| {
+                    run.key == pane_key
+                        || run
+                            .try_service_key(&pane.service_id)
+                            .is_some_and(|k| k == pane_key)
+                })
+                .map(|run| run.key.clone())
+                .collect()
+        };
+        if !matching_keys.is_empty() {
+            let now = Instant::now();
+            let mut activity = self
+                .run_last_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for key in matching_keys {
+                activity.insert(key, now);
+            }
+        }
+    }
+
+    fn remove_run_activity(&self, key: &runtree_protocol::DeploymentKey) {
+        self.run_last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    fn has_active_subscriber(&self) -> bool {
+        self.events_tx.receiver_count() > 0
+            || self.active_stream_watchers.load(Ordering::Relaxed) > 0
+    }
+}
+
+struct StreamWatchGuard {
+    ctx: Arc<DaemonCtx>,
+}
+
+impl StreamWatchGuard {
+    fn new(ctx: &Arc<DaemonCtx>) -> Self {
+        ctx.active_stream_watchers.fetch_add(1, Ordering::Relaxed);
+        Self {
+            ctx: Arc::clone(ctx),
+        }
+    }
+}
+
+impl Drop for StreamWatchGuard {
+    fn drop(&mut self) {
+        self.ctx
+            .active_stream_watchers
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -686,6 +785,9 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         env_cache,
         runs: Mutex::default(),
         pending_starts: Mutex::default(),
+        run_last_activity: Mutex::default(),
+        idle_stopping_runs: Mutex::default(),
+        next_conn_id: Arc::clone(&next_conn_id),
         next_start_token: AtomicU64::new(1),
         workers: Mutex::default(),
         events_tx,
@@ -693,6 +795,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
         shutdown_tx: shutdown_tx.clone(),
         teardown_done_rx,
         active_connections: AtomicUsize::new(0),
+        active_stream_watchers: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
     });
 
@@ -853,6 +956,7 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
                                             .forget(&run.id);
+                                        rec_ctx.remove_run_activity(key);
                                         rec_ctx.observation.forget_timeline(key);
                                         removed_run_ids.push(run.id.clone());
                                     }
@@ -885,6 +989,73 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                         }
                         rec_flag.store(false, Ordering::SeqCst);
                     });
+                }
+
+                // 2.5. Machine `limits.idleTimeout` watchdog: stop inactive runs when no
+                // interactive subscriber is attached and neither RPCs nor proxy traffic kept them active.
+                if ctx.has_active_subscriber() {
+                    ctx.touch_all_runs_activity();
+                } else {
+                    let active_non_starting: Vec<runtree_protocol::RunRecord> = {
+                        let runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+                        runs.values().filter(|r| !r.starting).cloned().collect()
+                    };
+                    if !active_non_starting.is_empty()
+                        && let Ok(Ok(machine)) =
+                            tokio::task::spawn_blocking(runtree_core::config::load_machine_config)
+                                .await
+                        && let Some(idle_secs) = machine.idle_timeout_secs
+                    {
+                        let idle_limit = Duration::from_secs(idle_secs);
+                        let now_mono = Instant::now();
+                        let now_ms = now_utc_ms();
+                        let idle_limit_ms =
+                            i64::try_from(idle_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+                        for run in active_non_starting {
+                            let last_act = {
+                                let mut map = ctx
+                                    .run_last_activity
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                *map.entry(run.key.clone()).or_insert(now_mono)
+                            };
+                            if now_mono.saturating_duration_since(last_act) < idle_limit {
+                                continue;
+                            }
+                            let svcs: BTreeSet<String> = run.selections.keys().cloned().collect();
+                            let scope = run_traffic_scope(&ctx, &run);
+                            let latest_traffic_ms = ctx
+                                .proxy
+                                .records_for_run(&scope, &svcs, false)
+                                .into_iter()
+                                .filter_map(|rec| parse_rfc3339_ms(&rec.ts).ok())
+                                .max();
+                            if let Some(ts_ms) = latest_traffic_ms {
+                                let age_ms = now_ms.saturating_sub(ts_ms);
+                                if age_ms < idle_limit_ms {
+                                    let adjusted = now_mono
+                                        .checked_sub(Duration::from_millis(age_ms.max(0) as u64))
+                                        .unwrap_or(now_mono);
+                                    ctx.run_last_activity
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(run.key.clone(), adjusted);
+                                    continue;
+                                }
+                            }
+                            let claimed = ctx
+                                .idle_stopping_runs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(run.key.clone());
+                            if claimed {
+                                let stop_ctx = Arc::clone(&ctx);
+                                tokio::spawn(async move {
+                                    stop_idle_run(stop_ctx, run, idle_limit).await;
+                                });
+                            }
+                        }
+                    }
                 }
 
                 // 3. Idle auto-shutdown: exit cleanly when completely idle for `idle_timeout`.
@@ -931,6 +1102,14 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     ctx.pty.stop_all_panes().await;
     *ctx.workers.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     ctx.runs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ctx.run_last_activity
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    ctx.idle_stopping_runs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     ctx.observation.clear_all();
     ctx.proxy.clear_traffic();
     ctx.env_cache.clear();
@@ -1000,6 +1179,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 struct EventStreamState {
+    _watch_guard: StreamWatchGuard,
     rx: broadcast::Receiver<LiveEvent>,
     key: runtree_protocol::DeploymentKey,
     service_keys: BTreeMap<String, runtree_protocol::DeploymentKey>,
@@ -1094,6 +1274,7 @@ impl EventStreamState {
 }
 
 struct TrafficStreamState {
+    _watch_guard: StreamWatchGuard,
     rx: broadcast::Receiver<runtree_protocol::TrafficRecord>,
     scope: Option<TrafficRunScope>,
     deployment_id: Option<String>,
@@ -1599,13 +1780,25 @@ async fn process_client_line(
             }))
         }
         RpcMethod::BeginStart { mut run } => {
-            if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
-                Err(RuntreeError::new(
-                    "INVALID_RUN_RECORD",
-                    "Run record scopes reference services absent from selections",
-                    ExitCode::InvalidArgs,
-                ))
-            } else {
+            async {
+                if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
+                    return Err(RuntreeError::new(
+                        "INVALID_RUN_RECORD",
+                        "Run record scopes reference services absent from selections",
+                        ExitCode::InvalidArgs,
+                    ));
+                }
+                let machine =
+                    tokio::task::spawn_blocking(runtree_core::config::load_machine_config)
+                        .await
+                        .map_err(|e| {
+                            RuntreeError::new(
+                                "INTERNAL_ERROR",
+                                format!("Failed loading machine config: {e}"),
+                                ExitCode::GeneralError,
+                            )
+                        })??;
+
                 let runs = ctx.runs.lock().unwrap();
                 let mut pending = ctx.pending_starts.lock().unwrap();
                 if runs.values().any(|r| r.id == run.id && r.key != run.key)
@@ -1613,39 +1806,43 @@ async fn process_client_line(
                         .values()
                         .any(|p| !p.cancelled && p.run.id == run.id && p.run.key != run.key)
                 {
-                    Err(RuntreeError::new(
+                    return Err(RuntreeError::new(
                         "RUN_ID_CONFLICT",
                         "The run ID is already in use",
                         ExitCode::Conflict,
-                    ))
-                } else {
-                    let token = ctx.next_start_token.fetch_add(1, Ordering::Relaxed);
-                    run.starting = true;
-                    run.tasks.clear();
-                    ctx.observation.record_lifecycle(
-                        &run.key,
-                        None,
-                        None,
-                        "starting".into(),
-                        None,
-                        None,
-                    );
-                    ctx.observation
-                        .set_mark(&run.key, "last-start".into(), None, true);
-                    pending.insert(
-                        run.key.clone(),
-                        PendingStartEntry {
-                            token,
-                            conn_id,
-                            run,
-                            cancelled: false,
-                            acquired_shared: Vec::new(),
-                            launched_services: Vec::new(),
-                        },
-                    );
-                    Ok(RpcResultData::StartToken { token })
+                    ));
                 }
+                if let Some(max) = machine.max_active_runs {
+                    check_active_run_limit(max, &run.key, &runs, &pending)?;
+                }
+                let token = ctx.next_start_token.fetch_add(1, Ordering::Relaxed);
+                run.starting = true;
+                run.tasks.clear();
+                ctx.observation.record_lifecycle(
+                    &run.key,
+                    None,
+                    None,
+                    "starting".into(),
+                    None,
+                    None,
+                );
+                ctx.observation
+                    .set_mark(&run.key, "last-start".into(), None, true);
+                ctx.touch_run_activity(&run.key);
+                pending.insert(
+                    run.key.clone(),
+                    PendingStartEntry {
+                        token,
+                        conn_id,
+                        run,
+                        cancelled: false,
+                        acquired_shared: Vec::new(),
+                        launched_services: Vec::new(),
+                    },
+                );
+                Ok(RpcResultData::StartToken { token })
             }
+            .await
         }
         RpcMethod::UpdatePendingStart {
             key,
@@ -1859,6 +2056,7 @@ async fn process_client_line(
                                                     true,
                                                 );
                                             }
+                                            ctx.touch_run_activity(&run.key);
                                             runs.insert(run.key.clone(), run);
                                             ctx.notify_state_changed();
                                             RpcResultData::Ok
@@ -1926,10 +2124,12 @@ async fn process_client_line(
                 );
                 ctx.observation
                     .set_mark(&key, "last-verify".into(), None, true);
+                ctx.touch_run_activity(&key);
             }
             Ok(RpcResultData::Ok)
         }
         RpcMethod::ForgetRun(key) => {
+            ctx.remove_run_activity(&key);
             let removed_id = if let Some(run) = ctx
                 .runs
                 .lock()
@@ -2017,9 +2217,12 @@ async fn process_client_line(
                 })
             }
         },
-        RpcMethod::WaitSettled(wait_req) => Box::pin(handle_wait_settled(ctx, wait_req))
-            .await
-            .map(RpcResultData::WaitSettled),
+        RpcMethod::WaitSettled(wait_req) => {
+            ctx.touch_run_activity(&wait_req.key);
+            Box::pin(handle_wait_settled(ctx, wait_req))
+                .await
+                .map(RpcResultData::WaitSettled)
+        }
         RpcMethod::AllocatePorts { count } => {
             if count == 0 || count > MAX_ALLOCATE_PORTS_COUNT {
                 Err(RuntreeError::new(
@@ -2080,11 +2283,13 @@ async fn process_client_line(
             .stop_and_remove_pane(&pane_id, false)
             .await
             .map(|()| RpcResultData::Ok),
-        RpcMethod::SendInput { pane_id, data_b64 } => ctx
-            .pty
-            .send_input_async(&pane_id, &data_b64)
-            .await
-            .map(|()| RpcResultData::Ok),
+        RpcMethod::SendInput { pane_id, data_b64 } => {
+            ctx.touch_run_by_pane_id(&pane_id);
+            ctx.pty
+                .send_input_async(&pane_id, &data_b64)
+                .await
+                .map(|()| RpcResultData::Ok)
+        }
         RpcMethod::ResizePane {
             pane_id,
             cols,
@@ -2272,6 +2477,7 @@ async fn process_client_line(
                 let snapshot_cursor = ctx.observation.current_cursor();
                 let (active_run_id, panes, proxy_records, service_keys) = match active_run {
                     Some(run) => {
+                        ctx.touch_run_activity(&run.key);
                         req.key = run.key.clone();
                         // When `--request-id` is supplied, include traffic from all services in the run
                         // so downstream service logs can correlate via the upstream route's `trace_id`.
@@ -2322,6 +2528,7 @@ async fn process_client_line(
             let snapshot_cursor = ctx.observation.current_cursor();
             let (active_run_id, panes, proxy_summary, on_demand_logs) = match active_run {
                 Some(run) => {
+                    ctx.touch_run_activity(&run.key);
                     let svcs: std::collections::BTreeSet<String> =
                         run.selections.keys().cloned().collect();
                     let scope = run_traffic_scope(ctx, &run);
@@ -2440,6 +2647,7 @@ async fn process_client_line(
             let (active_run_id, panes, pane_ids, proxy_records, service_keys, traffic_scope) =
                 match active_run {
                     Some(run) => {
+                        ctx.touch_run_activity(&run.key);
                         let svcs: std::collections::BTreeSet<String> = if req.services.is_empty() {
                             run.selections.keys().cloned().collect()
                         } else {
@@ -2539,6 +2747,7 @@ async fn process_client_line(
             };
             if !running_services.is_empty() {
                 *obs_stream = Some(EventStreamState {
+                    _watch_guard: StreamWatchGuard::new(ctx),
                     rx,
                     key: effective_key,
                     service_keys,
@@ -2580,6 +2789,11 @@ async fn process_client_line(
             } else {
                 None
             };
+            if let Some(ref run) = active_run {
+                ctx.touch_run_activity(&run.key);
+            } else if req.key.is_none() && req.deployment_id.is_none() {
+                ctx.touch_all_runs_activity();
+            }
             let mark_key = active_run
                 .as_ref()
                 .map(|r| r.key.clone())
@@ -2648,6 +2862,11 @@ async fn process_client_line(
             } else {
                 None
             };
+            if let Some(ref run) = active_run {
+                ctx.touch_run_activity(&run.key);
+            } else if req.key.is_none() && req.deployment_id.is_none() {
+                ctx.touch_all_runs_activity();
+            }
             let mark_key = active_run
                 .as_ref()
                 .map(|r| r.key.clone())
@@ -2713,6 +2932,7 @@ async fn process_client_line(
             *log_streams = None;
             *obs_stream = None;
             *traffic_stream = Some(TrafficStreamState {
+                _watch_guard: StreamWatchGuard::new(ctx),
                 rx,
                 scope,
                 deployment_id: req.deployment_id,
@@ -2737,6 +2957,13 @@ async fn process_client_line(
             include_lifecycle: inc_lc,
             status_only: st_only,
         } => {
+            if pane_ids.is_empty() {
+                ctx.touch_all_runs_activity();
+            } else {
+                for pid in &pane_ids {
+                    ctx.touch_run_by_pane_id(pid);
+                }
+            }
             *obs_stream = None;
             *traffic_stream = None;
             *log_streams = None;
@@ -2858,6 +3085,270 @@ async fn process_client_line(
         }
     }
     true
+}
+
+fn check_active_run_limit(
+    max: usize,
+    run_key: &runtree_protocol::DeploymentKey,
+    runs: &BTreeMap<runtree_protocol::DeploymentKey, runtree_protocol::RunRecord>,
+    pending: &BTreeMap<runtree_protocol::DeploymentKey, PendingStartEntry>,
+) -> RuntreeResult<()> {
+    let mut active_by_key: BTreeMap<
+        &runtree_protocol::DeploymentKey,
+        &runtree_protocol::RunRecord,
+    > = BTreeMap::new();
+    for (k, r) in runs.iter() {
+        if k != run_key {
+            active_by_key.insert(k, r);
+        }
+    }
+    for (k, p) in pending.iter() {
+        if !p.cancelled && k != run_key {
+            active_by_key.entry(k).or_insert(&p.run);
+        }
+    }
+    let active_count = active_by_key.len();
+    if active_count >= max {
+        let active_runs: Vec<serde_json::Value> = active_by_key
+            .values()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "repoRoot": r.key.repo_root,
+                    "worktreeSlug": r.worktree_slug,
+                })
+            })
+            .collect();
+        let stop_cmds = active_by_key
+            .values()
+            .take(3)
+            .map(|r| format!("`runtree stop --id {}`", r.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hint = if stop_cmds.is_empty() {
+            "Stop an active run with `runtree stop --id <id>` or raise `limits.maxActiveRuns` in `~/.runtree/config.yaml`."
+                .to_string()
+        } else {
+            format!(
+                "Stop an active run first (e.g. {stop_cmds}) or raise `limits.maxActiveRuns` in `~/.runtree/config.yaml`."
+            )
+        };
+        return Err(RuntreeError::new(
+            "ACTIVE_RUN_LIMIT_REACHED",
+            format!("Active run limit reached ({active_count}/{max} active runs)"),
+            ExitCode::Conflict,
+        )
+        .with_detail("maxActiveRuns", serde_json::json!(max))
+        .with_detail("activeCount", serde_json::json!(active_count))
+        .with_detail("activeRuns", serde_json::json!(active_runs))
+        .with_hint(hint));
+    }
+    Ok(())
+}
+
+/// Computes reverse startup waves from the daemon-recorded dependency graph.
+fn idle_stop_waves(run: &runtree_protocol::RunRecord) -> Vec<Vec<String>> {
+    let mut remaining: BTreeSet<String> = run.origins.keys().cloned().collect();
+    let mut waves = Vec::new();
+    while !remaining.is_empty() {
+        let dependencies: BTreeSet<String> = remaining
+            .iter()
+            .flat_map(|id| run.dependencies.get(id).into_iter().flatten().cloned())
+            .collect();
+        let wave: Vec<String> = remaining.difference(&dependencies).cloned().collect();
+        if wave.is_empty() {
+            waves.push(remaining.into_iter().collect());
+            break;
+        }
+        for id in &wave {
+            remaining.remove(id);
+        }
+        waves.push(wave);
+    }
+    waves
+}
+
+/// Gracefully stops an idle run in reverse dependency order, respecting shared-service
+/// ref-counts and `beforeStop`/`afterStop` hooks and never stopping external processes.
+async fn stop_idle_run(
+    ctx: Arc<DaemonCtx>,
+    run: runtree_protocol::RunRecord,
+    idle_limit: Duration,
+) {
+    struct IdleStoppingGuard {
+        ctx: Arc<DaemonCtx>,
+        key: runtree_protocol::DeploymentKey,
+    }
+    impl Drop for IdleStoppingGuard {
+        fn drop(&mut self) {
+            self.ctx
+                .idle_stopping_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+    }
+    let _stopping_guard = IdleStoppingGuard {
+        ctx: Arc::clone(&ctx),
+        key: run.key.clone(),
+    };
+
+    let op_conn_id = ctx.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    struct IdleLockGuard<'a> {
+        locks: &'a OpLockManager,
+        conn_id: u64,
+    }
+    impl Drop for IdleLockGuard<'_> {
+        fn drop(&mut self) {
+            self.locks.release_all_for_conn(self.conn_id);
+        }
+    }
+    let _lock_guard = IdleLockGuard {
+        locks: &ctx.locks,
+        conn_id: op_conn_id,
+    };
+
+    if ctx
+        .locks
+        .acquire(op_conn_id, &run.key.lock_key(), "idle-stop", 0)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    if ctx.has_active_subscriber() {
+        return;
+    }
+    let current = {
+        let runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+        match runs.get(&run.key) {
+            Some(r) if !r.starting => r.clone(),
+            _ => return,
+        }
+    };
+    let still_idle = ctx
+        .run_last_activity
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&current.key)
+        .is_some_and(|t| t.elapsed() >= idle_limit);
+    if !still_idle {
+        return;
+    }
+
+    let has_shared = current
+        .scopes
+        .values()
+        .any(|scope| *scope != ServiceScope::Run);
+    if has_shared {
+        let shared_lock =
+            runtree_protocol::DeploymentKey::shared_operation_lock(&current.key.repo_root);
+        if ctx
+            .locks
+            .acquire(op_conn_id, &shared_lock, "idle-stop", 0)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let panes = ctx.pty.list_panes();
+    for wave in idle_stop_waves(&current) {
+        let mut jobs = tokio::task::JoinSet::new();
+        for svc_id in wave {
+            if current.origins.get(&svc_id).copied() != Some(ServiceOrigin::Runtree) {
+                continue;
+            }
+            let Some(deployment) = current.try_service_key(&svc_id) else {
+                continue;
+            };
+            let scope = current
+                .scopes
+                .get(&svc_id)
+                .copied()
+                .unwrap_or(ServiceScope::Run);
+            if scope != ServiceScope::Run {
+                let repo_root = current.key.repo_root.clone();
+                let owner_env = deployment.owner_environment();
+                let svc_for_release = svc_id.clone();
+                let run_id_for_release = current.id.clone();
+                let remaining = tokio::task::spawn_blocking(move || {
+                    release_shared_owner(
+                        &repo_root,
+                        &owner_env,
+                        &svc_for_release,
+                        &run_id_for_release,
+                    )
+                })
+                .await;
+                match remaining {
+                    Ok(Ok(owners)) if !owners.is_empty() => continue,
+                    Ok(Err(_)) | Err(_) => continue,
+                    Ok(Ok(_)) => {}
+                }
+            }
+            let has_owned_pane = panes
+                .iter()
+                .any(|p| p.service_id == svc_id && p.deployment_key() == deployment);
+            if !has_owned_pane {
+                continue;
+            }
+            let pty = Arc::clone(&ctx.pty);
+            let req = StopServiceRequest {
+                deployment,
+                service_id: svc_id,
+                force: false,
+                skip_hooks: false,
+                timeout_override_ms: None,
+            };
+            jobs.spawn(async move {
+                let _ = pty.stop_service(&req).await;
+            });
+        }
+        while jobs.join_next().await.is_some() {}
+    }
+
+    ctx.observation.record_lifecycle(
+        &current.key,
+        None,
+        None,
+        "stopped".into(),
+        None,
+        Some("idle-timeout".into()),
+    );
+    let removed_id = {
+        let removed = ctx
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&current.key);
+        if let Some(ref removed_run) = removed {
+            ctx.workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .forget(&removed_run.id);
+        }
+        removed.map(|r| r.id)
+    };
+    ctx.remove_run_activity(&current.key);
+    ctx.observation.forget_timeline(&current.key);
+    ctx.observation
+        .clear_rollback_archive(&current.key, removed_id.as_deref());
+    if let Some(run_id) = removed_id {
+        if ctx.proxy.clear_default_route_if_run(&run_id) {
+            let _ = ctx.events_tx.send(RpcPushEvent::RoutesChanged);
+        }
+        ctx.notify_state_changed();
+        ctx.touch_activity();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(dir) = runtree_core::paths::run_scratch_dir(&run_id) {
+                runtree_core::paths::remove_scratch_dir_if_exists(&dir);
+            }
+        })
+        .await;
+    }
 }
 
 async fn handle_wait_settled(
@@ -3080,5 +3571,196 @@ mod tests {
             miss.is_none(),
             "cache entry must expire when wall clock exceeds TTL even if monotonic clock paused"
         );
+    }
+
+    #[test]
+    fn idle_stop_waves_stops_dependents_before_dependencies() {
+        let mut origins = BTreeMap::new();
+        origins.insert("db".into(), runtree_protocol::ServiceOrigin::Runtree);
+        origins.insert("api".into(), runtree_protocol::ServiceOrigin::Runtree);
+        origins.insert("web".into(), runtree_protocol::ServiceOrigin::Runtree);
+        let mut dependencies = BTreeMap::new();
+        dependencies.insert("api".into(), vec!["db".into()]);
+        dependencies.insert("web".into(), vec!["api".into()]);
+
+        let run = runtree_protocol::RunRecord {
+            tasks: BTreeMap::new(),
+            stale_services: BTreeMap::new(),
+            id: "run-1".into(),
+            key: runtree_protocol::DeploymentKey::new(
+                "/repo",
+                "db=local,api=local,web=local",
+                "/repo",
+                ServiceScope::Run,
+            ),
+            worktree_slug: "main".into(),
+            selections: BTreeMap::new(),
+            scopes: BTreeMap::new(),
+            origins,
+            dependencies,
+            preset: None,
+            startup_readiness: BTreeMap::new(),
+            verify_observations: BTreeMap::new(),
+            verify_configured_count: 0,
+            verify_observed_at: None,
+            verify_stale_reason: None,
+            starting: false,
+            cursor: None,
+            on_demand_logs: BTreeMap::new(),
+        };
+
+        let waves = idle_stop_waves(&run);
+        assert_eq!(
+            waves,
+            vec![
+                vec!["web".to_string()],
+                vec!["api".to_string()],
+                vec!["db".to_string()],
+            ]
+        );
+    }
+
+    fn sample_run(id: &str, repo: &str, wt: &str, slug: &str) -> runtree_protocol::RunRecord {
+        runtree_protocol::RunRecord {
+            tasks: BTreeMap::new(),
+            stale_services: BTreeMap::new(),
+            id: id.into(),
+            key: runtree_protocol::DeploymentKey::new(repo, "app=local", wt, ServiceScope::Run),
+            worktree_slug: slug.into(),
+            selections: BTreeMap::from([("app".into(), "local".into())]),
+            scopes: BTreeMap::from([("app".into(), ServiceScope::Run)]),
+            origins: BTreeMap::from([("app".into(), ServiceOrigin::External)]),
+            dependencies: BTreeMap::new(),
+            preset: None,
+            startup_readiness: BTreeMap::new(),
+            verify_observations: BTreeMap::new(),
+            verify_configured_count: 0,
+            verify_observed_at: None,
+            verify_stale_reason: None,
+            starting: false,
+            cursor: None,
+            on_demand_logs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn active_run_limit_counts_distinct_runs_and_pending_starts_excluding_self() {
+        let r1 = sample_run("run-1", "/repo-a", "/repo-a", "main");
+        let r2 = sample_run("run-2", "/repo-b", "/repo-b", "feat-1");
+        let r3 = sample_run("run-3", "/repo-c", "/repo-c", "feat-2");
+
+        let mut runs = BTreeMap::new();
+        runs.insert(r1.key.clone(), r1.clone());
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            r2.key.clone(),
+            PendingStartEntry {
+                token: 1,
+                conn_id: 1,
+                run: r2.clone(),
+                cancelled: false,
+                acquired_shared: Vec::new(),
+                launched_services: Vec::new(),
+            },
+        );
+
+        // Restarting r1 does not count against itself (only r2 is distinct -> 1 < 2).
+        check_active_run_limit(2, &r1.key, &runs, &pending).unwrap();
+
+        // Starting r3 hits the limit (r1 + r2 = 2 >= 2).
+        let err = check_active_run_limit(2, &r3.key, &runs, &pending).unwrap_err();
+        assert_eq!(err.code, "ACTIVE_RUN_LIMIT_REACHED");
+        assert_eq!(err.exit_code, ExitCode::Conflict as i32);
+        let details = err.details.unwrap();
+        assert_eq!(details["maxActiveRuns"], 2);
+        assert_eq!(details["activeCount"], 2);
+        assert_eq!(details["activeRuns"].as_array().unwrap().len(), 2);
+        let hint = err.hint.unwrap();
+        assert!(hint.contains("runtree stop --id run-1"));
+        assert!(hint.contains("runtree stop --id run-2"));
+
+        // Cancelled pending start does not count against the limit.
+        pending.get_mut(&r2.key).unwrap().cancelled = true;
+        check_active_run_limit(2, &r3.key, &runs, &pending).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_idle_run_respects_subscribers_and_emits_idle_timeout_observation() {
+        let (events_tx, _) = broadcast::channel::<RpcPushEvent>(64);
+        let (state_changed_tx, _) = watch::channel(0u64);
+        let (shutdown_tx, _) = watch::channel(false);
+        let (_teardown_done_tx, teardown_done_rx) = watch::channel(false);
+        let observation = Arc::new(ObservationStore::new());
+        let proxy = Arc::new(ProxyManager::new().with_observation(Arc::clone(&observation)));
+        let pty = Arc::new(
+            PtyManager::new(Arc::clone(&proxy), events_tx.clone())
+                .with_observation(Arc::clone(&observation)),
+        );
+        let ctx = Arc::new(DaemonCtx {
+            workers: Mutex::default(),
+            runs: Mutex::default(),
+            pending_starts: Mutex::default(),
+            run_last_activity: Mutex::default(),
+            idle_stopping_runs: Mutex::default(),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+            next_start_token: AtomicU64::new(1),
+            version: "test".into(),
+            socket_path: PathBuf::from("/tmp/test-idle.sock"),
+            socket_fallback: false,
+            started_at: now_utc_rfc3339(),
+            proxy,
+            pty,
+            observation: Arc::clone(&observation),
+            locks: Arc::new(OpLockManager::new()),
+            env_cache: Arc::new(EnvCommandCache::new()),
+            events_tx: events_tx.clone(),
+            state_changed_tx,
+            shutdown_tx,
+            teardown_done_rx,
+            active_connections: AtomicUsize::new(0),
+            active_stream_watchers: AtomicUsize::new(0),
+            last_activity: Mutex::new(Instant::now()),
+        });
+
+        let run = sample_run("idle-run-1", "/repo-idle", "/repo-idle", "main");
+        ctx.runs
+            .lock()
+            .unwrap()
+            .insert(run.key.clone(), run.clone());
+        ctx.run_last_activity
+            .lock()
+            .unwrap()
+            .insert(run.key.clone(), Instant::now() - Duration::from_secs(120));
+
+        // 1. With an active subscriber (e.g. TUI), stop_idle_run must NOT stop the run.
+        let sub = events_tx.subscribe();
+        stop_idle_run(Arc::clone(&ctx), run.clone(), Duration::from_secs(60)).await;
+        assert!(
+            ctx.runs.lock().unwrap().contains_key(&run.key),
+            "run must not be reaped while a subscriber is connected"
+        );
+        drop(sub);
+
+        // 2. Once subscriber disconnects, stop_idle_run stops/forgets the run and emits stopped(idle-timeout).
+        let mut live_rx = observation.subscribe_live();
+        stop_idle_run(Arc::clone(&ctx), run.clone(), Duration::from_secs(60)).await;
+        assert!(
+            !ctx.runs.lock().unwrap().contains_key(&run.key),
+            "idle run must be removed from active runs"
+        );
+        assert!(
+            !ctx.run_last_activity.lock().unwrap().contains_key(&run.key),
+            "idle run activity entry must be removed"
+        );
+        let ev = live_rx
+            .try_recv()
+            .expect("expected stopped lifecycle event");
+        match ev.event {
+            StoredEvent::Lifecycle(lc) => {
+                assert_eq!(lc.event, "stopped");
+                assert_eq!(lc.detail.as_deref(), Some("idle-timeout"));
+            }
+            other => panic!("expected lifecycle event, got {other:?}"),
+        }
     }
 }

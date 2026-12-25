@@ -92,7 +92,7 @@ fn validate_with_preferences(
             "UNSAFE_LINK_URI",
             "Link URI is empty or uses an untrusted scheme",
             ExitCode::InvalidArgs,
-        ).with_hint("Check the link and, for a trusted native app, set open.trustedSchemes in the personal config (`runtree inspect config --paths`)."));
+        ).with_hint("Check the link and, for a trusted native app, set open.trustedSchemes in ~/.runtree/config.yaml or your personal config (`runtree inspect config --paths`)."));
     }
     Ok(())
 }

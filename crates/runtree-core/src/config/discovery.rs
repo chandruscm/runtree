@@ -1,6 +1,7 @@
+use super::machine::EffectiveMachineConfig;
 use super::{LoadedConfig, Source, diagnostics, find_config_file, parse_config_value};
-use crate::paths::personal_config_path;
-use runtree_protocol::{ConfigMode, ExitCode, RuntreeError, RuntreeResult};
+use crate::paths::{personal_config_path, system_machine_config_path, user_machine_config_path};
+use runtree_protocol::{ConfigMode, ConfirmMode, ExitCode, RuntreeError, RuntreeResult};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -32,9 +33,56 @@ pub struct ConfigSources {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MachineConfigReport {
+    pub system_path: PathBuf,
+    pub user_path: Option<PathBuf>,
+    pub active_paths: Vec<PathBuf>,
+    pub confirm_mode: ConfirmMode,
+    pub confirm_mode_source: Option<String>,
+    pub max_active_runs: Option<usize>,
+    pub idle_timeout_secs: Option<u64>,
+    pub allow_external_reuse: bool,
+    pub worktree_base_dir: Option<String>,
+}
+
+impl From<&EffectiveMachineConfig> for MachineConfigReport {
+    fn from(m: &EffectiveMachineConfig) -> Self {
+        Self {
+            system_path: m.system_path.clone(),
+            user_path: m.user_path.clone(),
+            active_paths: m.active_paths(),
+            confirm_mode: m.confirm_mode,
+            confirm_mode_source: m.confirm_mode_source.clone(),
+            max_active_runs: m.max_active_runs,
+            idle_timeout_secs: m.idle_timeout_secs,
+            allow_external_reuse: m.allow_external_reuse,
+            worktree_base_dir: m.worktree_base_dir.clone(),
+        }
+    }
+}
+
+impl MachineConfigReport {
+    fn fallback_paths() -> Self {
+        Self {
+            system_path: system_machine_config_path(),
+            user_path: user_machine_config_path(),
+            active_paths: Vec::new(),
+            confirm_mode: ConfirmMode::AllowYes,
+            confirm_mode_source: None,
+            max_active_runs: None,
+            idle_timeout_secs: None,
+            allow_external_reuse: true,
+            worktree_base_dir: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigReport {
     #[serde(flatten)]
     pub sources: ConfigSources,
+    pub machine: MachineConfigReport,
     pub repo_root: PathBuf,
     pub worktree_path: PathBuf,
     pub checkout_path: PathBuf,
@@ -135,16 +183,29 @@ impl ConfigPaths {
         let loaded = result.and_then(|(selection, personal)| {
             super::load_selected(worktree, root, selection, personal)
         });
-        let user_config_warnings = match &loaded {
-            Ok(config) => config.user_config_warnings.clone(),
-            Err(_) if explicit.is_none() => paths
-                .migration_warning(worktree, root)
-                .into_iter()
-                .collect(),
-            Err(_) => vec![],
+        let (machine, user_config_warnings, diagnostic) = match &loaded {
+            Ok(config) => (
+                MachineConfigReport::from(&config.machine),
+                config.user_config_warnings.clone(),
+                None,
+            ),
+            Err(load_err) => match super::machine::load_machine_config() {
+                Ok(m) => {
+                    let warnings = m.warnings.clone();
+                    // A new checkout with no candidates is normal for path discovery.
+                    let diag = primary_path.as_ref().map(|_| load_err.clone());
+                    (MachineConfigReport::from(&m), warnings, diag)
+                }
+                Err(machine_err) => (
+                    MachineConfigReport::fallback_paths(),
+                    vec![],
+                    Some(machine_err),
+                ),
+            },
         };
         let report = ConfigReport {
             sources,
+            machine,
             user_config_warnings,
             repo_root: root.to_owned(),
             worktree_path: worktree.to_owned(),
@@ -153,12 +214,7 @@ impl ConfigPaths {
             } else {
                 paths.repository
             },
-            // A new checkout with no candidates is normal for path discovery.
-            diagnostic: loaded
-                .as_ref()
-                .err()
-                .filter(|_| primary_path.is_some())
-                .cloned(),
+            diagnostic,
         };
         Ok(ConfigInspection {
             report,
@@ -185,42 +241,6 @@ impl ConfigPaths {
 
     pub fn select(&self, explicit: Option<&Path>) -> RuntreeResult<ConfigSelection> {
         self.resolve(explicit).map(|(selection, _)| selection)
-    }
-
-    /// Old files are never parsed, including when a legacy file is malformed.
-    pub(super) fn migration_warning(&self, worktree: &Path, root: &Path) -> Option<String> {
-        let home = self.personal.ancestors().nth(3)?;
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-        let hash = crate::worktree_state::fnv1a64_hex(&canonical.to_string_lossy());
-        let old_project = home.join("projects").join(hash);
-        let mut ignored = Vec::new();
-        for (dir, stem) in [
-            (home, "config"),
-            (old_project.as_path(), "config"),
-            (worktree, "runtree.local"),
-            (root, "runtree.local"),
-        ] {
-            if let Some(path) = ["yaml", "yml", "jsonc", "json"]
-                .map(|ext| dir.join(format!("{stem}.{ext}")))
-                .into_iter()
-                .find(|p| p.is_file())
-                && !ignored.contains(&path)
-            {
-                ignored.push(path);
-            }
-        }
-        if ignored.is_empty() {
-            return None;
-        }
-        let files = ignored
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(format!(
-            "Ignored legacy configuration: {files}. Move applicable settings, including runtime.allowExternalReuse: false, to {}. Use configMode: merge for an overlay.",
-            self.personal.display()
-        ))
     }
 
     pub(super) fn resolve(

@@ -2029,7 +2029,58 @@ pub struct CreatedWorktree {
     pub symlinked: Vec<String>,
 }
 
-/// Creates a new git worktree and hydrates it using the shared `hydrate_worktree` engine.
+/// Resolves the parent directory under which a new worktree `<slug>` directory will be created.
+///
+/// Precedence:
+/// 1. `base_dir_override` (CLI `--base-dir`): expands leading `~/`; relative paths resolve against `repo_root`.
+/// 2. `machine_base_dir` (`worktree.baseDir` in machine config): expands leading `~/`; if it contains `{repo}`,
+///    substitutes `slugify(&ctx.repo_name)`, otherwise auto-namespaces as `<base>/<repo_slug>-<hash8>`.
+/// 3. Default: `<parent_of_repo>/<repo_name>-worktrees`.
+pub fn resolve_worktree_base_dir(
+    ctx: &RepoContext,
+    base_dir_override: Option<&str>,
+    machine_base_dir: Option<&str>,
+) -> PathBuf {
+    let repo_root = Path::new(&ctx.repo_root);
+    if let Some(b) = base_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = crate::paths::expand_tilde_path(b);
+        let p = PathBuf::from(expanded);
+        return if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
+    }
+    if let Some(mb) = machine_base_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = crate::paths::expand_tilde_path(mb);
+        let repo_slug = slugify(&ctx.repo_name);
+        if expanded.contains("{repo}") {
+            let replaced = expanded.replace("{repo}", &repo_slug);
+            let p = PathBuf::from(replaced);
+            return if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
+        }
+        let p = PathBuf::from(expanded);
+        let base = if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
+        let canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let hash = crate::worktree_state::fnv1a64_hex(&canon.to_string_lossy());
+        return base.join(format!("{repo_slug}-{}", &hash[..8]));
+    }
+    repo_root
+        .parent()
+        .unwrap_or(repo_root)
+        .join(format!("{}-worktrees", ctx.repo_name))
+}
+
+/// Creates a new git worktree and hydrates it using the shared `hydrate_worktree` engine,
+/// loading `worktree.baseDir` from machine config when `base_dir_override` is `None`.
 pub fn create_worktree(
     ctx: &RepoContext,
     config: &RuntreeConfig,
@@ -2037,6 +2088,33 @@ pub fn create_worktree(
     branch: &str,
     from_ref: Option<&str>,
     base_dir_override: Option<&str>,
+) -> RuntreeResult<CreatedWorktree> {
+    let machine_base_dir = if base_dir_override.is_none() {
+        crate::config::load_machine_config()?.worktree_base_dir
+    } else {
+        None
+    };
+    create_worktree_with_machine_base_dir(
+        ctx,
+        config,
+        config_path,
+        branch,
+        from_ref,
+        base_dir_override,
+        machine_base_dir.as_deref(),
+    )
+}
+
+/// Creates a new git worktree and hydrates it using the shared `hydrate_worktree` engine,
+/// honoring an explicit CLI `base_dir_override` or a pre-loaded `machine_base_dir`.
+pub fn create_worktree_with_machine_base_dir(
+    ctx: &RepoContext,
+    config: &RuntreeConfig,
+    config_path: Option<&Path>,
+    branch: &str,
+    from_ref: Option<&str>,
+    base_dir_override: Option<&str>,
+    machine_base_dir: Option<&str>,
 ) -> RuntreeResult<CreatedWorktree> {
     if !ctx.is_git_repo {
         return Err(RuntreeError::new(
@@ -2069,19 +2147,7 @@ pub fn create_worktree(
     let repo_root = Path::new(&ctx.repo_root);
     let slug = slugify(branch);
 
-    let base_dir = if let Some(b) = base_dir_override {
-        let p = PathBuf::from(b);
-        if p.is_absolute() {
-            p
-        } else {
-            repo_root.join(p)
-        }
-    } else {
-        repo_root
-            .parent()
-            .unwrap_or(repo_root)
-            .join(format!("{}-worktrees", ctx.repo_name))
-    };
+    let base_dir = resolve_worktree_base_dir(ctx, base_dir_override, machine_base_dir);
 
     fs::create_dir_all(&base_dir).map_err(|e| {
         RuntreeError::new(
