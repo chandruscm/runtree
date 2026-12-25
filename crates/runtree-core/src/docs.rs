@@ -459,20 +459,23 @@ Use `links` for additional destinations.
   suffix if longer) so every service, worktree and run resolves to `<label>.<publicDomain>`. Use
   `RUNTREE_PUBLIC_SCHEME` (`https` by default; accepts `http` or `https`) to choose the external
   scheme.
-- **Template public URLs (`publicUrl`):** Set `routing.bind` and `routing.publicUrl` explicitly for
-  remote access (`RUNTREE_BIND` and `RUNTREE_PUBLIC_URL` override them). `publicUrl` supports
-  `{port}` in both `proxy` and `direct` modes (for example `https://{port}-preview.example.test`),
-  and optional multi-dot `{host}` in `proxy` mode (for example `https://{host}.preview.example.test`,
-  expanding `{host}` to the dot-separated route name when multi-level wildcard DNS/TLS is available).
-  Without `{host}` or `publicDomain`, `publicUrl` applies to the default fallback route: a primary
-  host without `name` or `subdomain` in the default checkout or a repository route, or a run pinned
-  via `runtree daemon default-route --id ID` (`--clear` resets it, and stopping the target run clears
-  it automatically).
-- **Gateway `X-Forwarded-Host` allowlisting:** When active public routes exist, the proxy matches
-  incoming `X-Forwarded-Host` strictly against active public route hostnames (and active external
-  `publicUrl` fallback hosts) and rejects untrusted `X-Forwarded-Host` headers with `403 Forbidden`.
-  In local-only mode with no active public routes, `X-Forwarded-Host` is ignored and never forwarded
-  downstream.
+- **Template public URLs (`publicUrl`) & precedence:** Set `routing.bind` and `routing.publicUrl`
+  explicitly for remote access (`RUNTREE_BIND` and `RUNTREE_PUBLIC_URL` override them). Public-origin
+  precedence is `RUNTREE_PUBLIC_DOMAIN > RUNTREE_PUBLIC_URL > routing.publicDomain > routing.publicUrl`.
+  `publicUrl` supports `{port}` in both `proxy` and `direct` modes (for example
+  `https://{port}-preview.example.test`), and optional multi-dot `{host}` in `proxy` mode (for
+  example `https://{host}.preview.example.test`, expanding `{host}` to the dot-separated route name
+  when multi-level wildcard DNS/TLS is available). Without `{host}` or `publicDomain`, `publicUrl`
+  applies to the default fallback route: a primary host without `name` or `subdomain` in the default
+  checkout or a repository route, or a run pinned via `runtree daemon default-route --id ID`
+  (`--clear` resets it, and stopping the target run clears it automatically).
+- **Gateway `X-Forwarded-Host` allowlisting:** `X-Forwarded-Host` is only evaluated when active
+  public routes exist, matching strictly against active public route hostnames (and active external
+  `publicUrl` fallback hosts). On loopback binds, it is evaluated only when `Host` is a local proxy
+  address, rejecting untrusted or malformed `X-Forwarded-Host` values with `403 Forbidden`; on
+  non-loopback binds (such as `0.0.0.0`), untrusted or malformed values fail closed with
+  `404 Not Found`. In local-only mode with no active public routes, `X-Forwarded-Host` is ignored
+  and never forwarded downstream.
 - **Automatic loopback pinning:** Whenever a routed service has a public URL (`publicDomain` or
   `publicUrl`), HTTP probes across `ready`, `health` and `verify` automatically rewrite requests for
   the public origin to loopback `127.0.0.1` with the appropriate `Host` header, so checks succeed
@@ -575,8 +578,9 @@ bypassed by `--yes`, `--config`, or `--state-dir`/`RUNTREE_HOME`:
 
 User defaults (`open`, `proxy`, and machine proxy listener defaults `routing.{tld, port, cert, key, bind}`)
 can be set in machine config (`$HOME/.runtree/config.yaml` overrides `/etc/runtree/config.yaml`).
-Personal `runtree.local.yaml` can override `open` and `proxy` per clone; repository `runtree.yaml`
-rejects both. Inactive personal files supply no settings or trust grants. Use `--state-dir DIR` or
+Personal `runtree.local.yaml` can override `open`, `proxy`, and machine `routing.{tld, port, cert, key, bind}`
+defaults per clone in `merge` or `override` mode; repository `runtree.yaml` rejects `open` and `proxy`.
+Inactive personal files supply no settings or trust grants. Use `--state-dir DIR` or
 `RUNTREE_HOME` to isolate daemon state, sockets and per-project personal configs.
 
 HTTP and HTTPS links work by default. Allow additional native schemes in out-of-tree machine or
@@ -795,8 +799,9 @@ paths, active sources and effective machine boundaries.
 2. **Personal config** — `~/.runtree/projects/<slug>-<hash>/runtree.local.yaml` (one file per local
    clone, shared across all linked worktrees; the directory uses the main checkout's name and a short
    hash of its canonical path).
-   - Supports per-clone overrides for `open`, `proxy`, and `configMode` (`fallback` | `merge` |
-     `override`) over project topology. Rejects machine-only keys (`runtime`, `policy`, `limits`,
+   - Supports per-clone overrides for `open`, `proxy`, machine `routing.{tld, port, cert, key, bind}`
+     defaults (in `merge` or `override` mode), and `configMode` (`fallback` | `merge` | `override`)
+     over project topology. Rejects machine-only keys (`runtime`, `policy`, `limits`,
      `worktree.baseDir`). Inspect with `runtree docs --schema personal`.
 3. **Repository config** — `runtree.yaml` (or `.yml`) in the selected checkout, falling back to the
    main checkout's file.
@@ -808,7 +813,7 @@ paths, active sources and effective machine boundaries.
 `-w` selects a checkout by path, slug or branch. Use an exact path to disambiguate.
 `--config FILE` loads only that project file, requires a complete config, excludes saved personal
 presets and checks a personal file's `configMode` without applying its precedence (machine-wide
-boundaries still apply).
+boundaries and machine user defaults for `open`, `proxy` and `routing` still apply).
 
 Personal `configMode` controls how `runtree.local.yaml` combines with repository YAML:
 
@@ -1349,12 +1354,14 @@ execute a complete, hermetic lifecycle without touching any local developer daem
   signal interruption (`--shutdown-timeout`, default `6s`) before removing the ephemeral state dir.
 - **Controls:** `--timeout <DUR>` (global budget across startup, verify and exec; default `5m`),
   `--shutdown-timeout <DUR>` (default `6s`), `-s/--service <SVC>` (run `-- <CMD...>` in that
-  service's resolved directory and environment instead of worktree-wide env), `--non-interactive`
-  (disables confirmation prompts and stdin passthrough; `--yes` still obeys machine
-  `policy.confirmMode`), `--no-verify`, `--no-setup`, `--no-tls`, `--proxy`, `--env-passthrough <VAR>`,
-  `--compact`, `--json`.
+  service's resolved directory and environment instead of worktree-wide env), `--yes` (approve
+  `confirm: true` choices when permitted by machine `policy.confirmMode`), `--no-verify`,
+  `--no-setup`, `--no-tls`, `--proxy`, `--env-passthrough <VAR>`, `--compact`, `--json`.
+  `runtree ci` is always non-interactive and always disables external reuse;
+  `runtree start --ephemeral` accepts `--non-interactive`, `--no-external-reuse`, and `--yes`
+  explicitly.
 - **Redacted reports & diagnostics:** Write redacted outputs before teardown with `--junit <PATH>`
-  (JUnit XML), `--summary-markdown <PATH>` (GitHub Flavored Markdown summary),
+  (JUnit XML), `--summary-markdown <PATH>` (Markdown summary),
   `--diagnostics-dir <PATH>` (pre-teardown redacted service logs, proxy traffic errors and summary),
   and `--diagnostics-on <failure|always>` (default `failure`).
 
@@ -1652,11 +1659,21 @@ mod tests {
         }
 
         let routing = render_doc_section("routing").unwrap();
-        for needle in ["ports: [broker]", "services.queue.ports.broker"] {
+        for needle in [
+            "ports: [broker]",
+            "services.queue.ports.broker",
+            "RUNTREE_PUBLIC_DOMAIN > RUNTREE_PUBLIC_URL > routing.publicDomain > routing.publicUrl",
+            "403 Forbidden",
+            "404 Not Found",
+        ] {
             assert!(routing.contains(needle), "routing missing {needle}");
         }
 
         let commands = render_doc_section("commands").unwrap();
+        assert!(
+            !commands.contains("GitHub Flavored Markdown"),
+            "commands should use neutral Markdown wording"
+        );
         for needle in [
             "services.<id>.originUrl",
             "inspect diff",
@@ -1672,6 +1689,8 @@ mod tests {
             "deployments[].lastVerify",
             "worktrees[].deployments[].lastVerify",
             "deployments[].services.<id>.startupReadiness",
+            "`runtree ci` is always non-interactive",
+            "`--non-interactive`, `--no-external-reuse`, and `--yes`",
         ] {
             assert!(commands.contains(needle), "commands missing {needle}");
         }

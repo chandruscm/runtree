@@ -33,7 +33,7 @@ runtree is a local development orchestrator that intentionally executes commands
 Examples of **in-scope** vulnerabilities include:
 
 - **Secret redaction leaks:** Secret values from `envCommand`, `envFiles` marked `secret: true`, `secrets:` patterns, redacted exports, or sensitive env vars leaking into logs (managed or on-demand `logs:`), proxy traffic records, `--json` output, dry-run previews, or error messages.
-- **Trust boundary bypasses:** Repository configuration bypassing personal security controls (for example, authorizing `open.trustedSchemes` outside an active personal `runtree.local.yaml`, or bypassing `runtime.allowExternalReuse: false`).
+- **Trust boundary bypasses:** Repository configuration, CLI flags (`--yes`, `--config`, `--state-dir`), or personal config bypassing machine-wide boundaries in `/etc/runtree/config.yaml` and `~/.runtree/config.yaml` (`policy.confirmMode`, `limits`, `runtime.allowExternalReuse`, `worktree.baseDir`); repository configuration setting or authorizing out-of-tree machine or active personal `open.trustedSchemes`, `open.schemes`, or `open.apps`; or bypassing reverse-proxy `X-Forwarded-Host` allowlisting or `X-Forwarded-Proto` validation.
 - **Reverse proxy, TLS, and cookie isolation flaws:** Request smuggling, cross-origin/cookie leakage outside configured scopes, or mishandling of local CA certificates/keys.
 - **Daemon & IPC boundary issues:** Overly permissive Unix socket / state directory permissions or unintended local privilege escalation.
 - **Release & packaging integrity:** Tampering or provenance flaws in official GitHub Release archives, Homebrew formula updates, or npm packages.

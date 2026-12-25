@@ -209,7 +209,7 @@ runtree separates machine-wide policy/defaults, per-clone personal preferences a
 | Layer | Location | Owns | Schema |
 | --- | --- | --- | --- |
 | **Machine** | `/etc/runtree/config.yaml` (optional) and `~/.runtree/config.yaml` | Machine-only boundaries (`policy.confirmMode`, `limits.{maxActiveRuns, idleTimeout}`, `runtime.allowExternalReuse`, `worktree.baseDir`) plus default `open`, `proxy`, and proxy listener defaults `routing.{tld, port, cert, key, bind}` | `runtree docs --schema machine` |
-| **Personal** | `~/.runtree/projects/<name>-<hash>/runtree.local.yaml` | Per-clone overrides for `open`, `proxy`, and `configMode` (`fallback` \| `merge` \| `override`) over project topology (shared across a clone and its linked worktrees) | `runtree docs --schema personal` |
+| **Personal** | `~/.runtree/projects/<name>-<hash>/runtree.local.yaml` | Per-clone overrides for `open`, `proxy`, machine `routing.{tld, port, cert, key, bind}` defaults (in `merge`/`override` mode), and `configMode` (`fallback` \| `merge` \| `override`) over project topology (shared across a clone and its linked worktrees) | `runtree docs --schema personal` |
 | **Repository** | `./runtree.yaml` (or `.yml`) | Portable project topology (`services`, `tasks`, `contexts`, `worktree`, `routing.publicDomain`, `routing.publicUrl`, optional `presets`) | `runtree docs --schema` |
 
 ### Machine-wide policy and defaults
@@ -229,7 +229,7 @@ worktree:
   baseDir: ~/worktrees    # auto-namespaced <baseDir>/<repo>-<hash8>/<slug>, or use {repo}
 ```
 
-For user defaults (`open`, `proxy`, and `routing.{tld, port, cert, key, bind}`), `$HOME/.runtree/config.yaml` overrides `/etc/runtree/config.yaml`, and personal `runtree.local.yaml` can override `open` and `proxy` per clone. Repository `runtree.yaml` rejects `open`, `proxy`, `configMode`, `runtime`, `policy`, `limits` and `worktree.baseDir`.
+For user defaults (`open`, `proxy`, and `routing.{tld, port, cert, key, bind}`), `$HOME/.runtree/config.yaml` overrides `/etc/runtree/config.yaml`, and personal `runtree.local.yaml` can override `open`, `proxy`, and machine `routing.{tld, port, cert, key, bind}` defaults per clone in `merge` or `override` mode. Repository `runtree.yaml` rejects `open`, `proxy`, `configMode`, `runtime`, `policy`, `limits` and `worktree.baseDir`.
 
 ### Project and personal settings
 
@@ -241,7 +241,7 @@ If the file already exists, **Use a coding agent** copies a prompt to help you r
 
 runtree updates an existing `runtree/SKILL.md` first. Otherwise it looks for a project skills directory, then project instructions or an agent directory. The wizard asks when several locations match. With no existing convention, it uses `.agents/skills/runtree/SKILL.md` and `AGENTS.md`. See `runtree docs --section commands` for supported locations and `--agent-dir`.
 
-An explicit `--config FILE` selects that project file alone and excludes saved personal presets (machine-wide boundaries still apply). The selected file must be complete. When selecting the personal file explicitly, runtree checks `configMode` but skips automatic merging. Personal YAML accepts `configMode`:
+An explicit `--config FILE` selects that project file alone and excludes saved personal presets (machine-wide boundaries and machine user defaults for `open`, `proxy` and `routing` still apply). The selected file must be complete. When selecting the personal file explicitly, runtree checks `configMode` but skips automatic merging. Personal YAML accepts `configMode`:
 
 | Mode | With repo YAML | Without repo YAML |
 | --- | --- | --- |
@@ -277,8 +277,8 @@ RUNTREE_PUBLIC_DOMAIN=preview.example.test runtree start client=local api=local
 ```
 
 - **Single-label RFC-1035/6125 hostnames:** Multi-label proxy routes flatten into a single DNS label (`<= 63` chars, hash-suffixed when longer), matching `*.<publicDomain>`.
-- **Template URLs (`publicUrl`):** `routing.publicUrl` / `RUNTREE_PUBLIC_URL` also supports `{port}` (in `proxy` and `direct` modes) and optional multi-dot `{host}` (in `proxy` mode).
-- **Allowlisted gateway forwarding:** Behind an upstream gateway, the proxy matches `X-Forwarded-Host` strictly against active public route hostnames (rejecting untrusted values with `403`); in local-only mode, `X-Forwarded-Host` is ignored and stripped.
+- **Template URLs (`publicUrl`) & precedence:** `routing.publicUrl` / `RUNTREE_PUBLIC_URL` also supports `{port}` (in `proxy` and `direct` modes) and optional multi-dot `{host}` (in `proxy` mode). Public-origin precedence is `RUNTREE_PUBLIC_DOMAIN > RUNTREE_PUBLIC_URL > routing.publicDomain > routing.publicUrl`.
+- **Allowlisted gateway forwarding:** Behind an upstream gateway, `X-Forwarded-Host` is only evaluated when active public routes exist: the proxy matches it strictly against active public route hostnames (on loopback binds, only when `Host` is a local proxy address, rejecting untrusted or malformed values with `403`; on non-loopback binds such as `0.0.0.0`, returning `404` for untrusted or malformed values). In local-only mode with no active public routes, `X-Forwarded-Host` is ignored and stripped.
 - **Shared cookies & loopback probes:** `routing.shareCookies: true` rewrites eligible cookies to `Domain=<publicDomain>` on public-domain routes. HTTP probes across `ready`, `health` and `verify` automatically pin public origins to loopback `127.0.0.1` with the target `Host` header so checks succeed inside containers and sandboxes.
 
 ## Atomic ephemeral CI (`runtree ci`)
@@ -295,10 +295,10 @@ runtree ci client=local api=local \
   -- ./run-tests
 
 # Verify-only mode (omit `-- <cmd>` to assert startup + verify checks pass)
-runtree ci -p local --non-interactive
+runtree ci -p local
 ```
 
-Equivalent via `start`: `runtree start --ephemeral --exec [SVC=ENV...] -- <cmd>`. Each ephemeral run allocates a short private temporary `--state-dir` and private daemon (using Linux `PR_SET_CHILD_SUBREAPER` where available), runs optional `-s/--service <SVC>` commands in that service's resolved directory and environment, writes redacted JUnit XML / Markdown / diagnostics artifacts before teardown, and guarantees bounded cleanup on success, failure or interruption.
+`runtree ci` is always non-interactive and always disables external reuse (`--no-external-reuse` implied); pass `--yes` when confirmation is needed and permitted by machine `policy.confirmMode`. Equivalent via `start`: `runtree start --ephemeral [--exec] [SVC=ENV...] -- <cmd>`, which accepts `--non-interactive`, `--no-external-reuse` and `--yes` explicitly. Each ephemeral run allocates a short private temporary `--state-dir` and private daemon (using Linux `PR_SET_CHILD_SUBREAPER` where available), runs optional `-s/--service <SVC>` commands in that service's resolved directory and environment, writes redacted JUnit XML / Markdown / diagnostics artifacts before teardown, and guarantees bounded cleanup on success, failure or interruption.
 
 ## License
 
