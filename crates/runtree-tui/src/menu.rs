@@ -13,8 +13,9 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Clear as ClearArea, Paragraph},
 };
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -597,24 +598,36 @@ pub struct Inline<W: Write> {
 }
 
 static INLINE_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+static INLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 impl<W: Write> Inline<W> {
     pub fn enter(out: W) -> io::Result<Self> {
         INLINE_PANIC_HOOK.call_once(|| {
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                if !TERMINAL.plain {
-                    let mut stdout = io::stdout();
-                    if TERMINAL.color {
-                        let _ = queue!(stdout, SetAttribute(Attribute::Reset));
+                if INLINE_ACTIVE.swap(false, Ordering::SeqCst) {
+                    if !TERMINAL.plain {
+                        if io::stderr().is_terminal() {
+                            let mut stderr = io::stderr();
+                            if TERMINAL.color {
+                                let _ = queue!(stderr, SetAttribute(Attribute::Reset));
+                            }
+                            let _ = execute!(stderr, Show);
+                        } else if io::stdout().is_terminal() {
+                            let mut stdout = io::stdout();
+                            if TERMINAL.color {
+                                let _ = queue!(stdout, SetAttribute(Attribute::Reset));
+                            }
+                            let _ = execute!(stdout, Show);
+                        }
                     }
-                    let _ = execute!(stdout, Show);
+                    let _ = terminal::disable_raw_mode();
                 }
-                let _ = terminal::disable_raw_mode();
                 prev_hook(info);
             }));
         });
         terminal::enable_raw_mode()?;
+        INLINE_ACTIVE.store(true, Ordering::SeqCst);
         // Prime crossterm's lazy SIGWINCH handler before querying terminal size
         // and flushing the first frame so immediate resizes are never missed.
         if !TERMINAL.plain {
@@ -769,6 +782,7 @@ impl<W: Write> Inline<W> {
 
 impl<W: Write> Drop for Inline<W> {
     fn drop(&mut self) {
+        INLINE_ACTIVE.store(false, Ordering::SeqCst);
         let _ = self.clear();
         if !TERMINAL.plain {
             if TERMINAL.color {

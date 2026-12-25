@@ -312,25 +312,29 @@ struct TerminalGuard {
 }
 
 static TERMINAL_PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 impl TerminalGuard {
     fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
         TERMINAL_PANIC_HOOK.call_once(|| {
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                let _ = disable_raw_mode();
-                let mut stdout = io::stdout();
-                let _ = execute!(
-                    stdout,
-                    Show,
-                    DisableBracketedPaste,
-                    DisableMouseCapture,
-                    LeaveAlternateScreen
-                );
+                if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let _ = disable_raw_mode();
+                    let mut stdout = io::stdout();
+                    let _ = execute!(
+                        stdout,
+                        Show,
+                        DisableBracketedPaste,
+                        DisableMouseCapture,
+                        LeaveAlternateScreen
+                    );
+                }
                 prev_hook(info);
             }));
         });
         enable_raw_mode()?;
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let guard = Self {
             mouse_enabled: true,
         };
@@ -362,6 +366,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
         let _ = execute!(

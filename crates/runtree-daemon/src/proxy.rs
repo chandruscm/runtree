@@ -2047,19 +2047,6 @@ async fn handle_proxy_request(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_valid_request_id)
             .unwrap_or_else(|| request_id.clone());
-        traffic.record_with_secrets(
-            effective_request_id.clone(),
-            trace_id.clone(),
-            source,
-            method_str.clone(),
-            host.clone(),
-            &raw_pq,
-            upstream_res.status().as_u16(),
-            ttfb_ms,
-            Some(&route),
-            None,
-            Some(&route_secrets),
-        );
 
         if upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let mut client_res = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
@@ -2105,12 +2092,30 @@ async fn handle_proxy_request(
                     Some(&route_secrets),
                 );
             };
+            traffic.record_with_secrets(
+                effective_request_id.clone(),
+                trace_id.clone(),
+                source,
+                method_str,
+                host,
+                &raw_pq,
+                StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+                ttfb_ms,
+                Some(&route),
+                None,
+                Some(&route_secrets),
+            );
             let upstream_upgrade = hyper::upgrade::on(&mut upstream_res);
             tokio::spawn(async move {
                 let _ws_permit = ws_permit;
-                if let Ok((client_io, upstream_io)) =
-                    tokio::try_join!(client_upgrade, upstream_upgrade)
-                {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let upgraded = tokio::select! {
+                    res = async { tokio::try_join!(client_upgrade, upstream_upgrade) } => res,
+                    _ = shutdown_rx.changed() => return,
+                };
+                if let Ok((client_io, upstream_io)) = upgraded {
                     let mut c = TokioIo::new(client_io);
                     let mut u = TokioIo::new(upstream_io);
                     tokio::select! {
@@ -2128,7 +2133,20 @@ async fn handle_proxy_request(
             return Ok(built);
         }
 
-        // Upstream declined upgrade; stream its normal HTTP response
+        // Upstream declined upgrade; record its response once and stream its normal HTTP response
+        traffic.record_with_secrets(
+            effective_request_id.clone(),
+            trace_id.clone(),
+            source,
+            method_str,
+            host,
+            &raw_pq,
+            upstream_res.status().as_u16(),
+            ttfb_ms,
+            Some(&route),
+            None,
+            Some(&route_secrets),
+        );
         let (mut parts, body) = upstream_res.into_parts();
         parts.headers.remove("transfer-encoding");
         parts.headers.remove("connection");

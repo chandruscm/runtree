@@ -153,6 +153,7 @@ impl InitPlan {
                 ),
                 ExitCode::InvalidArgs,
             )
+            .with_hint("Specify a configuration file path inside a directory.")
         })?;
         if self.mode.is_some() {
             use std::os::unix::fs::DirBuilderExt;

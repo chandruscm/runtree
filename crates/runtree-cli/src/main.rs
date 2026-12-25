@@ -944,7 +944,8 @@ fn main() -> StdExitCode {
                 "RUNTIME_INIT_ERROR",
                 format!("Failed to initialize async runtime: {e}"),
                 ExitCode::GeneralError,
-            );
+            )
+            .with_hint("Check available system thread limits and retry.");
             return StdExitCode::from(
                 (print_error(&err, should_emit_json(json_flag)) & 0xff) as u8,
             );
