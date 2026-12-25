@@ -490,6 +490,7 @@ pub async fn reconcile_deleted_worktrees(pty: &PtyManager, locks: &OpLockManager
                                 service_id: service_id.clone(),
                                 force: false,
                                 skip_hooks: false,
+                                timeout_override_ms: None,
                             };
                             if pty.stop_service(&stop_req).await.is_ok() {
                                 stopped_total += shared_panes.len();

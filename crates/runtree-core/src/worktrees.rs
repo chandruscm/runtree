@@ -2069,7 +2069,7 @@ pub fn create_worktree(
     let repo_root = Path::new(&ctx.repo_root);
     let slug = slugify(branch);
 
-    let base_dir = if let Some(b) = base_dir_override.or(config.worktree.base_dir.as_deref()) {
+    let base_dir = if let Some(b) = base_dir_override {
         let p = PathBuf::from(b);
         if p.is_absolute() {
             p

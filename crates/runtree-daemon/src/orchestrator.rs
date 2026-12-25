@@ -1367,6 +1367,7 @@ impl<'a> LaunchBatch<'a> {
                         service_id: svc.id.clone(),
                         force: false,
                         skip_hooks: false,
+                        timeout_override_ms: None,
                     })
                     .await;
             }
@@ -2453,6 +2454,7 @@ pub async fn restart_service_or_deployment_with_options(
                         service_id: svc.id.clone(),
                         force: false,
                         skip_hooks: true,
+                        timeout_override_ms: None,
                     })
                     .await?;
                 let mut action = batch
@@ -2783,6 +2785,7 @@ fn build_start_service_request(
     let route = svc.route.as_ref().map(|r| RouteRegistrationSpec {
         mode: r.mode,
         hostname: r.hostname.clone(),
+        public_hostname: r.public_hostname.clone(),
         paths: r.paths.clone(),
         url: r.url.clone(),
         https: r.https,
@@ -2798,6 +2801,7 @@ fn build_start_service_request(
         cert_path: resolved.routing_cert.clone(),
         key_path: resolved.routing_key.clone(),
         cookie_domain: r.cookie_domain.clone(),
+        public_cookie_domain: None,
     });
 
     let (caller_path, caller_env) = collect_caller_env(svc, cli_passthrough);

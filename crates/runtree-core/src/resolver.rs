@@ -1927,6 +1927,7 @@ pub fn resolve_inputs(
         routing_bind: runtime_env.effective_bind,
         routing_tld: config.routing.tld.clone(),
         routing_public_url: runtime_env.public_url,
+        routing_public_domain: None,
         routing_cert: resolved_routing_cert,
         routing_key: resolved_routing_key,
         routing_ca_bundle,

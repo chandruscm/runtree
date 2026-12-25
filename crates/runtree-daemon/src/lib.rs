@@ -151,6 +151,7 @@ mod tests {
 
         proxy.register_route(RouteInfo {
             hostname: "app.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("http://app.localhost:{proxy_port}"),
             target_port: upstream_a,
@@ -163,10 +164,12 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
         proxy.register_route(RouteInfo {
             hostname: "feat.app.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("http://feat.app.localhost:{proxy_port}"),
             target_port: upstream_b,
@@ -179,6 +182,7 @@ mod tests {
             https: false,
             is_default_fallback: false,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 
@@ -598,6 +602,7 @@ mod tests {
 
         proxy.register_route(RouteInfo {
             hostname: "feat-tls.api.myapp.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("https://feat-tls.api.myapp.localhost:{tls_port}"),
             target_port: upstream,
@@ -610,6 +615,7 @@ mod tests {
             https: true,
             is_default_fallback: false,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 
@@ -658,6 +664,7 @@ mod tests {
 
         let mk_route = |prefix: Option<&str>, svc: &str, target: u16| RouteInfo {
             hostname: "samehost.localhost".into(),
+            public_hostname: None,
             path_prefix: prefix.map(str::to_string),
             url: match prefix {
                 Some(p) => format!("http://samehost.localhost:{proxy_port}{p}"),
@@ -673,6 +680,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         };
 
@@ -817,6 +825,7 @@ mod tests {
 
         proxy.register_route(RouteInfo {
             hostname: "cloudapp.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("https://{proxy_port}-sbx1.e2b.app"),
             target_port: fe_port,
@@ -829,10 +838,12 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
         proxy.register_route(RouteInfo {
             hostname: "cloudapp.localhost".into(),
+            public_hostname: None,
             path_prefix: Some("/api".into()),
             url: format!("https://{proxy_port}-sbx1.e2b.app/api"),
             target_port: api_port,
@@ -846,6 +857,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 
@@ -1075,6 +1087,7 @@ mod tests {
             routing_bind: "127.0.0.1".into(),
             routing_tld: "localhost".into(),
             routing_public_url: None,
+            routing_public_domain: None,
             routing_cert: None,
             routing_key: None,
             routing_ca_bundle: None,
@@ -1326,6 +1339,7 @@ print(msg)
             service_id: "web".into(),
             force: false,
             skip_hooks: false,
+            timeout_override_ms: None,
         })
         .await
         .unwrap();
@@ -1488,6 +1502,7 @@ print(msg)
             routing_bind: "127.0.0.1".into(),
             routing_tld: "localhost".into(),
             routing_public_url: None,
+            routing_public_domain: None,
             routing_cert: None,
             routing_key: None,
             routing_ca_bundle: None,
@@ -1708,6 +1723,7 @@ print(msg)
             .unwrap();
         proxy.register_route(RouteInfo {
             hostname: "wsclose.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("http://wsclose.localhost:{proxy_port}"),
             target_port: upstream_port,
@@ -1720,6 +1736,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 
@@ -1882,6 +1899,7 @@ print(msg)
                 route: Some(runtree_protocol::RouteRegistrationSpec {
                     mode: runtree_protocol::RouteMode::Proxy,
                     hostname: "wt-vanished.reconcile.localhost".into(),
+                    public_hostname: None,
                     paths: vec![],
                     url: format!("http://wt-vanished.reconcile.localhost:{proxy_port}"),
                     https: false,
@@ -1897,6 +1915,7 @@ print(msg)
                     cert_path: None,
                     key_path: None,
                     cookie_domain: None,
+                    public_cookie_domain: None,
                 }),
                 allocated_ports: BTreeMap::new(),
                 stop_signal: StopSignal::SIGTERM,
@@ -1978,6 +1997,7 @@ print(msg)
             .unwrap();
         proxy.register_route(runtree_protocol::RouteInfo {
             hostname: "v6app.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("http://v6app.localhost:{proxy_port}"),
             target_port: upstream_port,
@@ -1990,6 +2010,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 
@@ -2038,6 +2059,7 @@ print(msg)
 
         proxy.register_route(RouteInfo {
             hostname: "safeapp.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: "https://my-tunnel.trycloudflare.com".into(),
             target_port: fe_port,
@@ -2050,6 +2072,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 
@@ -2132,6 +2155,7 @@ print(msg)
                     route: Some(runtree_protocol::RouteRegistrationSpec {
                         mode: runtree_protocol::RouteMode::Direct,
                         hostname: "local.condens.io".into(),
+                        public_hostname: None,
                         paths: vec![],
                         url: "https://local.condens.io:<allocated-port>/app".into(),
                         https: true,
@@ -2147,6 +2171,7 @@ print(msg)
                         cert_path: None,
                         key_path: None,
                         cookie_domain: None,
+                        public_cookie_domain: None,
                     }),
                     allocated_ports: BTreeMap::new(),
                     stop_signal: StopSignal::SIGTERM,
@@ -2218,6 +2243,7 @@ print(msg)
                 route: Some(runtree_protocol::RouteRegistrationSpec {
                     mode: runtree_protocol::RouteMode::Direct,
                     hostname: "local.condens.io".into(),
+                    public_hostname: None,
                     paths: vec![],
                     url: format!("https://local.condens.io:{fixed_port}/app"),
                     https: true,
@@ -2233,6 +2259,7 @@ print(msg)
                     cert_path: None,
                     key_path: None,
                     cookie_domain: None,
+                    public_cookie_domain: None,
                 }),
                 allocated_ports: BTreeMap::new(),
                 stop_signal: StopSignal::SIGTERM,
@@ -2277,6 +2304,7 @@ print(msg)
                     service_id: "webapp".into(),
                     force: true,
                     skip_hooks: false,
+                    timeout_override_ms: None,
                 })
                 .await;
         }
@@ -2432,6 +2460,7 @@ print(msg)
             service_id: "warn-svc".into(),
             force: true,
             skip_hooks: false,
+            timeout_override_ms: None,
         })
         .await
         .unwrap();
@@ -2559,6 +2588,7 @@ print(msg)
             service_id: "restart-svc".into(),
             force: true,
             skip_hooks: false,
+            timeout_override_ms: None,
         })
         .await
         .unwrap();
@@ -2722,6 +2752,7 @@ print(msg)
             .unwrap();
         proxy.register_route(RouteInfo {
             hostname: "feat-a.myapp.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("http://feat-a.myapp.localhost:{proxy_port}"),
             target_port: upstream_port,
@@ -2734,6 +2765,7 @@ print(msg)
             https: false,
             is_default_fallback: true,
             cookie_domain: Some("myapp.localhost".into()),
+            public_cookie_domain: None,
             deployment_id: None,
         });
 

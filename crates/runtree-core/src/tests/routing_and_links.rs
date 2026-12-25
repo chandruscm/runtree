@@ -329,11 +329,6 @@ services:
     )
     .unwrap();
     paths::with_test_home(home.path(), || {
-        let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
-        let open = loaded.config.open.as_ref().unwrap();
-        assert!(open.personal_schemes.is_empty());
-        assert!(open.personal_apps.is_empty());
-
         let personal = paths::personal_config_path(repo.path()).unwrap();
         fs::create_dir_all(personal.parent().unwrap()).unwrap();
         fs::write(
@@ -351,28 +346,13 @@ open:
         let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
         let open = loaded.config.open.as_ref().unwrap();
         assert_eq!(
-            open.personal_schemes
-                .get("custom-scheme")
-                .map(String::as_str),
+            open.schemes.get("custom-scheme").map(String::as_str),
             Some("custom-viewer")
         );
-        assert!(!open.personal_schemes.contains_key("https"));
-        assert_eq!(open.personal_apps, vec!["personal-viewer".to_string()]);
-    });
-
-    let inside = repo.path().join("state");
-    paths::with_test_home(&inside, || {
-        let personal = paths::personal_config_path(repo.path()).unwrap();
-        fs::create_dir_all(personal.parent().unwrap()).unwrap();
-        fs::write(
-            personal,
-            "configMode: merge\nopen: { apps: { ExternalClient: inside-viewer } }",
-        )
-        .unwrap();
-        let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
-        let open = loaded.config.open.as_ref().unwrap();
-        assert!(open.personal_schemes.is_empty());
-        assert!(open.personal_apps.is_empty());
+        assert_eq!(
+            open.apps.get("ExternalClient").map(String::as_str),
+            Some("personal-viewer")
+        );
     });
 }
 

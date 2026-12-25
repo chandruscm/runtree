@@ -158,13 +158,24 @@ impl RuntreeConfig {
         {
             return Err(RuntreeError::new(
                 "CONFIG_INVALID",
-                "Invalid routing.publicUrl: must be an HTTP(S) URL without credentials (optional `{port}` placeholder supported)",
+                "Invalid routing.publicUrl: must be an HTTP(S) URL without credentials (optional `{port}` and `{host}` placeholders supported)",
                 ExitCode::InvalidArgs,
             )
             .with_detail("field", "routing.publicUrl".into())
             .with_hint(
-                "Use an HTTP(S) origin like \"https://preview.example.test\" or \"https://{port}-preview.example.test\".",
+                "Use an HTTP(S) origin like \"https://preview.example.test\", \"https://{port}-preview.example.test\", or \"https://{host}.preview.example.test\".",
             ));
+        }
+        if let Some(ref public_domain) = self.routing.public_domain
+            && !is_valid_public_domain(public_domain)
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "Invalid routing.publicDomain: expected a bare DNS suffix without scheme, port, wildcard `*`, or path (<= 180 chars)",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "routing.publicDomain".into())
+            .with_hint("Use a bare domain suffix such as \"preview.example.test\"."));
         }
         if self.routing.cert.is_some() != self.routing.key.is_some() {
             return Err(RuntreeError::new(
@@ -1525,4 +1536,120 @@ fn validate_route_config(
         }
     }
     Ok(())
+}
+
+impl MachineConfig {
+    /// Validates semantic constraints on machine-wide configuration (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).
+    pub fn validate(&self) -> RuntreeResult<()> {
+        if self.limits.max_active_runs == Some(0) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "Invalid limits.maxActiveRuns 0: must be at least 1",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "limits.maxActiveRuns".into())
+            .with_hint("Set `limits.maxActiveRuns` to a positive integer or omit it."));
+        }
+        if let Some(ref raw) = self.limits.idle_timeout {
+            let secs = parse_age_duration_secs(raw).map_err(|mut err| {
+                err.code = "CONFIG_INVALID".to_string();
+                err.message = format!("Invalid limits.idleTimeout: {}", err.message);
+                err.with_detail("field", "limits.idleTimeout".into())
+                    .with_hint("Use a positive duration such as \"30m\" or \"2h\".")
+            })?;
+            if secs == 0 {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid limits.idleTimeout: duration must be greater than 0",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "limits.idleTimeout".into())
+                .with_hint("Use a positive duration such as \"30m\" or \"2h\"."));
+            }
+        }
+        if let Some(ref routing) = self.routing {
+            if let Some(ref tld) = routing.tld
+                && !is_valid_tld(tld)
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid routing.tld: expected a domain suffix",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "routing.tld".into()));
+            }
+            if routing.port == Some(0) {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid routing.port 0: port must be between 1 and 65535",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "routing.port".into()));
+            }
+            if let Some(ref bind) = routing.bind
+                && bind.trim().parse::<std::net::IpAddr>().is_err()
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid routing.bind: expected an IP address like \"127.0.0.1\" or \"0.0.0.0\"",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "routing.bind".into()));
+            }
+            if routing.cert.is_some() != routing.key.is_some() {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "routing.cert and routing.key must be provided together",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "routing.cert".into()));
+            }
+            if let Some(ref cert) = routing.cert
+                && (cert.trim().is_empty() || cert.chars().any(|c| c.is_control()))
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid routing.cert: path cannot be empty or contain control characters",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "routing.cert".into()));
+            }
+            if let Some(ref key) = routing.key
+                && (key.trim().is_empty() || key.chars().any(|c| c.is_control()))
+            {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid routing.key: path cannot be empty or contain control characters",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "routing.key".into()));
+            }
+        }
+        if let Some(ref open) = self.open
+            && open
+                .trusted_schemes
+                .iter()
+                .any(|s| !is_trustable_uri_scheme(s))
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "open.trustedSchemes contains an invalid or prohibited URI scheme",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "open.trustedSchemes".into())
+            .with_hint("Use bare native scheme names without `:`."));
+        }
+        if let Some(ref wt) = self.worktree
+            && let Some(ref base_dir) = wt.base_dir
+            && (base_dir.trim().is_empty() || base_dir.chars().any(|c| c.is_control()))
+        {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "Invalid worktree.baseDir: must be a non-empty path without control characters",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "worktree.baseDir".into()));
+        }
+        Ok(())
+    }
 }

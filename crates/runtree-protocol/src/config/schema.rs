@@ -2,11 +2,9 @@ use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::RuntreeConfig;
+use super::{MachineConfig, RuntreeConfig};
 
-/// Generates the JSON Schema document for `runtree.yaml`,
-/// used by IDE YAML language servers and `runtree schema`.
-pub fn build_runtree_json_schema() -> Value {
+fn build_raw_runtree_json_schema() -> Value {
     let schema = schema_for!(RuntreeConfig);
     let mut document = serde_json::to_value(schema).expect("schema serialization should succeed");
     for (field, property) in document["properties"].as_object_mut().unwrap() {
@@ -24,7 +22,31 @@ pub fn build_runtree_json_schema() -> Value {
             "description": "Optional top-level extension fields (for reusable YAML anchors), ignored after anchor expansion."
         }
     });
+    document
+}
+
+/// Generates the JSON Schema document for repository `runtree.yaml`,
+/// used by IDE YAML language servers and `runtree docs --schema`.
+pub fn build_runtree_json_schema() -> Value {
+    let mut document = build_raw_runtree_json_schema();
+    if let Some(props) = document["properties"].as_object_mut() {
+        props.remove("open");
+        props.remove("proxy");
+    }
+    if let Some(defs) = document["$defs"].as_object_mut() {
+        defs.remove("OpenPreferencesConfig");
+        defs.remove("ProxyConfig");
+    }
     // Schema output is canonical, independent of application data ordering.
+    document.sort_all_objects();
+    document
+}
+
+/// Generates the JSON Schema document for machine-wide `~/.runtree/config.yaml` and `/etc/runtree/config.yaml`.
+pub fn build_machine_json_schema() -> Value {
+    let schema = schema_for!(MachineConfig);
+    let mut document = serde_json::to_value(schema).expect("schema serialization should succeed");
+    document["title"] = serde_json::json!("Machine runtree configuration");
     document.sort_all_objects();
     document
 }
@@ -110,7 +132,7 @@ fn standalone_requirements(
 /// A merge overlay may supply a single property inside a nested definition.
 /// The complete result is always checked against the repository model.
 pub fn build_personal_json_schema() -> Value {
-    let mut schema = build_runtree_json_schema();
+    let mut schema = build_raw_runtree_json_schema();
     let mut partial = std::collections::BTreeSet::new();
     let required = standalone_requirements(&schema, &schema["$defs"], &mut partial)
         .expect("repository configuration has required keys");
@@ -125,10 +147,6 @@ pub fn build_personal_json_schema() -> Value {
     schema["properties"]["configMode"] = serde_json::json!({
         "type":"string", "enum":ConfigMode::ALL, "default":ConfigMode::default(),
         "description":"Use when the repo config is absent, merge over it, or replace it."
-    });
-    schema["properties"]["runtime"] = serde_json::json!({
-        "type":"object", "additionalProperties":false,
-        "properties":{"allowExternalReuse":{"type":"boolean"}},"required":["allowExternalReuse"]
     });
     schema["if"] = serde_json::json!({"properties":{"configMode":{"const":ConfigMode::Merge}},"required":["configMode"]});
     schema["else"] = required;

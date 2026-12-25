@@ -1102,9 +1102,74 @@ mod tests {
         assert!(valid_public_url_template(
             "http://preview.example.test:{port}"
         ));
-        assert!(!valid_public_url_template("https://{host}.example.test"));
+        assert!(valid_public_url_template("https://{host}.example.test"));
+        assert!(valid_public_url_template(
+            "https://{host}.example.test:{port}"
+        ));
+        assert!(!valid_public_url_template("https://{unknown}.example.test"));
         assert!(!valid_public_url_template("https://user:pass@example.test"));
         assert!(!valid_public_url_template("ftp://example.test"));
+
+        assert!(is_valid_public_domain("preview.acme.dev"));
+        assert!(is_valid_public_domain("example.test"));
+        assert!(!is_valid_public_domain("*.preview.acme.dev"));
+        assert!(!is_valid_public_domain("https://preview.acme.dev"));
+        assert!(!is_valid_public_domain("preview.acme.dev:443"));
+        assert!(!is_valid_public_domain("preview.acme.dev/path"));
+        assert!(!is_valid_public_domain("127.0.0.1"));
+        assert!(!is_valid_public_domain(""));
+
+        let valid_machine: MachineConfig = serde_json::from_value(serde_json::json!({
+            "policy": { "confirmMode": "tty-only" },
+            "limits": { "maxActiveRuns": 4, "idleTimeout": "2h" },
+            "runtime": { "allowExternalReuse": false },
+            "open": { "trustedSchemes": ["my-editor"], "schemes": { "https": "none" } },
+            "proxy": { "enabled": false, "url": "http://127.0.0.1:9090" },
+            "routing": { "tld": "localhost", "port": 1356, "bind": "127.0.0.1" },
+            "worktree": { "baseDir": "~/worktrees" }
+        }))
+        .unwrap();
+        valid_machine.validate().unwrap();
+
+        for bad_machine in [
+            serde_json::json!({ "limits": { "maxActiveRuns": 0 } }),
+            serde_json::json!({ "limits": { "idleTimeout": "0s" } }),
+            serde_json::json!({ "limits": { "idleTimeout": "never" } }),
+            serde_json::json!({ "routing": { "port": 0 } }),
+            serde_json::json!({ "routing": { "bind": "not-an-ip" } }),
+            serde_json::json!({ "routing": { "cert": "/tmp/a.pem" } }),
+            serde_json::json!({ "open": { "trustedSchemes": ["javascript"] } }),
+            serde_json::json!({ "worktree": { "baseDir": "   " } }),
+        ] {
+            let cfg: MachineConfig = serde_json::from_value(bad_machine).unwrap();
+            assert!(cfg.validate().is_err(), "expected machine validation error");
+        }
+
+        let machine_schema = build_machine_json_schema();
+        assert!(machine_schema["properties"]["policy"].is_object());
+        assert!(machine_schema["properties"]["limits"].is_object());
+        assert!(machine_schema["properties"]["runtime"].is_object());
+        assert!(machine_schema["properties"]["worktree"].is_object());
+        assert!(machine_schema["properties"]["open"].is_object());
+        assert!(machine_schema["properties"]["proxy"].is_object());
+        assert!(machine_schema["properties"]["routing"].is_object());
+
+        let repo_schema = build_runtree_json_schema();
+        assert!(repo_schema["properties"].get("open").is_none());
+        assert!(repo_schema["properties"].get("proxy").is_none());
+        assert!(
+            repo_schema["$defs"]["WorktreeHooksConfig"]["properties"]
+                .get("baseDir")
+                .is_none()
+        );
+        assert!(
+            repo_schema["$defs"]["RoutingGlobalConfig"]["properties"]["publicDomain"].is_object()
+        );
+
+        let personal_schema = build_personal_json_schema();
+        assert!(personal_schema["properties"]["open"].is_object());
+        assert!(personal_schema["properties"]["proxy"].is_object());
+        assert!(personal_schema["properties"].get("runtime").is_none());
 
         let valid: RuntreeConfig = serde_json::from_value(serde_json::json!({
             "version": 1,

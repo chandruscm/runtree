@@ -280,6 +280,8 @@ pub struct RouteRegistrationSpec {
     #[serde(default)]
     pub mode: RouteMode,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     pub url: String,
@@ -302,6 +304,8 @@ pub struct RouteRegistrationSpec {
     pub key_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_cookie_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +372,8 @@ pub struct StopServiceRequest {
     pub force: bool,
     #[serde(default)]
     pub skip_hooks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_override_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -71,16 +71,49 @@ pub fn valid_endpoint(raw: &str) -> bool {
     })
 }
 
+/// Validates a bare DNS wildcard preview domain suffix (e.g. `"preview.example.test"`).
+/// Rejects schemes, ports, wildcards (`*`), whitespace, paths, IP literals, and domains longer
+/// than 180 characters (ensuring `<63-char-label>.<domain>` always fits within 253 bytes).
+pub fn is_valid_public_domain(domain: &str) -> bool {
+    let trimmed = domain.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 180
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 /// Validates a `routing.publicUrl` / `RUNTREE_PUBLIC_URL` template.
 /// Allows plain HTTP(S) origins without credentials, query, or fragment, or parameterized `{port}`
-/// templates (e.g. `"https://{port}-sbx.example.test"`).
+/// and/or `{host}` templates (e.g. `"https://{port}-sbx.example.test"` or `"https://{host}.preview.example.test"`).
 pub fn valid_public_url_template(raw: &str) -> bool {
     let trimmed = raw.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return false;
     }
-    let check_sub = |sample_port: &str| {
-        let substituted = trimmed.replace("{port}", sample_port);
+    let check_sub = |sample_port: &str, sample_host: &str| {
+        let substituted = trimmed
+            .replace("{port}", sample_port)
+            .replace("{host}", sample_host);
         if substituted.contains('{') || substituted.contains('}') {
             return false;
         }
@@ -93,7 +126,7 @@ pub fn valid_public_url_template(raw: &str) -> bool {
                 && u.fragment().is_none()
         })
     };
-    check_sub("1356") && check_sub("65535")
+    check_sub("1356", "app.proj") && check_sub("65535", "svc-1.proj")
 }
 
 pub fn has_interpolation(raw: &str) -> bool {

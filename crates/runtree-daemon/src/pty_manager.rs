@@ -1363,6 +1363,7 @@ impl PtyManager {
             } else if route_spec.paths.is_empty() {
                 let route = RouteInfo {
                     hostname: route_spec.hostname.clone(),
+                    public_hostname: route_spec.public_hostname.clone(),
                     path_prefix: None,
                     url: route_spec.url.clone(),
                     target_port,
@@ -1375,6 +1376,7 @@ impl PtyManager {
                     https: route_spec.https,
                     is_default_fallback: route_spec.is_default_fallback,
                     cookie_domain: route_spec.cookie_domain.clone(),
+                    public_cookie_domain: route_spec.public_cookie_domain.clone(),
                     deployment_id: Some(req.deployment_id.clone()),
                 };
                 self.proxy
@@ -1390,6 +1392,7 @@ impl PtyManager {
                     };
                     let route = RouteInfo {
                         hostname: route_spec.hostname.clone(),
+                        public_hostname: route_spec.public_hostname.clone(),
                         path_prefix: Some(prefix.clone()),
                         url: full_url,
                         target_port,
@@ -1402,6 +1405,7 @@ impl PtyManager {
                         https: route_spec.https,
                         is_default_fallback: route_spec.is_default_fallback,
                         cookie_domain: route_spec.cookie_domain.clone(),
+                        public_cookie_domain: route_spec.public_cookie_domain.clone(),
                         deployment_id: Some(req.deployment_id.clone()),
                     };
                     self.proxy

@@ -2366,6 +2366,7 @@ mod tests {
         proxy.register_direct_ports("direct", vec![ports[0]]);
         proxy.register_route(RouteInfo {
             hostname: "app.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: "http://app.localhost".into(),
             target_port: ports[1],
@@ -2378,6 +2379,7 @@ mod tests {
             https: false,
             is_default_fallback: false,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
         {
@@ -2472,6 +2474,7 @@ mod tests {
 
         let route = RouteInfo {
             hostname: "api.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: "http://api.localhost".into(),
             target_port: 4000,
@@ -2484,6 +2487,7 @@ mod tests {
             https: false,
             is_default_fallback: false,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: Some("run-1".into()),
         };
 
@@ -2722,6 +2726,7 @@ mod tests {
             .unwrap();
         proxy.register_route(RouteInfo {
             hostname: "ws.localhost".into(),
+            public_hostname: None,
             path_prefix: None,
             url: format!("http://ws.localhost:{proxy_port}"),
             target_port: upstream_port,
@@ -2734,6 +2739,7 @@ mod tests {
             https: false,
             is_default_fallback: true,
             cookie_domain: None,
+            public_cookie_domain: None,
             deployment_id: None,
         });
 

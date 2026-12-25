@@ -250,6 +250,8 @@ pub struct PaneInfo {
 pub struct RouteInfo {
     pub hostname: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_prefix: Option<String>,
     pub url: String,
     pub target_port: u16,
@@ -264,6 +266,8 @@ pub struct RouteInfo {
     pub is_default_fallback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_cookie_domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_id: Option<String>,
 }
@@ -300,6 +304,8 @@ pub struct ResolvedRouteSpec {
     pub mode: RouteMode,
     pub route_name: String,
     pub hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -748,6 +754,8 @@ pub struct ResolvedDeployment {
     pub routing_tld: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_public_domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

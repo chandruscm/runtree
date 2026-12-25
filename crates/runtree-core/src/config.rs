@@ -653,8 +653,8 @@ fn load_selected(
     let Layers {
         sources,
         grants,
-        personal_open_schemes,
-        personal_open_apps,
+        personal_open_schemes: _,
+        personal_open_apps: _,
         warnings: mut user_config_warnings,
         deny_external,
     } = layers;
@@ -675,11 +675,6 @@ fn load_selected(
             .open
             .get_or_insert_with(Default::default)
             .trusted_schemes = grants;
-    }
-    if !personal_open_schemes.is_empty() || !personal_open_apps.is_empty() {
-        let open = config.open.get_or_insert_with(Default::default);
-        open.personal_schemes = personal_open_schemes;
-        open.personal_apps = personal_open_apps;
     }
     config
         .validate()

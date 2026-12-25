@@ -12,11 +12,13 @@ pub use contexts::{ContextRecord, Contexts};
 pub use primitives::{
     DEFAULT_HTTP_PROXY_PORT, DEFAULT_HTTPS_PROXY_PORT, endpoint_context_error, has_interpolation,
     is_trustable_uri_scheme, is_valid_direct_host, is_valid_env_key, is_valid_env_secret_pattern,
-    is_valid_identifier, is_valid_route_name, is_valid_secret_pattern, is_valid_tld,
-    matches_secret_pattern, parse_age_duration_secs, parse_byte_size, parse_duration_ms,
-    valid_endpoint, valid_public_url_template,
+    is_valid_identifier, is_valid_public_domain, is_valid_route_name, is_valid_secret_pattern,
+    is_valid_tld, matches_secret_pattern, parse_age_duration_secs, parse_byte_size,
+    parse_duration_ms, valid_endpoint, valid_public_url_template,
 };
-pub use schema::{ConfigMode, build_personal_json_schema, build_runtree_json_schema};
+pub use schema::{
+    ConfigMode, build_machine_json_schema, build_personal_json_schema, build_runtree_json_schema,
+};
 
 use primitives::{
     default_dot, default_env_command_timeout, default_env_command_ttl, default_health_failures,
@@ -1046,11 +1048,11 @@ pub struct ProxyConfig {
     pub no_proxy: String,
 }
 
-/// Optional personal link-opening preferences (see `runtree inspect config --paths`).
+/// Optional personal link-opening preferences (configured in `~/.runtree/config.yaml` or `runtree.local.yaml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenPreferencesConfig {
-    /// Additional URI schemes trusted for native links. Only honored in the active personal `runtree.local.yaml` outside the checkout. Use scheme names without `:`. Repository settings cannot authorize schemes.
+    /// Additional URI schemes trusted for native links. Use scheme names without `:`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_schemes: Vec<String>,
     /// Override the native application launched for a URI scheme. Set `"none"` to print/copy the URL instead of launching an external app.
@@ -1059,12 +1061,94 @@ pub struct OpenPreferencesConfig {
     /// Remap a native application name referenced by a repo's `links.<id>.app`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, String>,
-    /// Scheme-scoped applications explicitly authorized by an out-of-tree personal layer.
-    #[serde(skip)]
-    pub personal_schemes: BTreeMap<String, String>,
-    /// Application names explicitly authorized by an out-of-tree personal layer.
-    #[serde(skip)]
-    pub personal_apps: Vec<String>,
+}
+
+/// Machine-wide confirmation policy for `confirm: true` selections and tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConfirmMode {
+    /// Allow interactive TTY approval or explicit `--yes` (default).
+    #[default]
+    AllowYes,
+    /// Require an interactive human TTY for protected selections/tasks; reject `--yes` in non-TTY sessions.
+    TtyOnly,
+    /// Block all `confirm: true` selections/tasks even in a TTY (locked-down sandbox/CI policy).
+    DenyAll,
+}
+
+/// Machine-wide security policy settings (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PolicyConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_mode: Option<ConfirmMode>,
+}
+
+/// Machine-wide resource and concurrency limits (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineLimitsConfig {
+    /// Maximum concurrent active runs across all repos on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_runs: Option<usize>,
+    /// Automatically stop active runs after this duration of inactivity (e.g. `"2h"`, `"30m"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<String>,
+}
+
+/// Machine-wide runtime boundaries (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineRuntimeConfig {
+    /// Allow services with `reuseExternal` to attach to matching externally owned processes (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_external_reuse: Option<bool>,
+}
+
+/// Machine-wide proxy listener defaults (overridable by `runtree.yaml` and `runtree.local.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineRoutingDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tld: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// Machine-wide worktree directory layout (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineWorktreeConfig {
+    /// Parent directory for `runtree wt new` worktrees. Defaults to sibling `../<repo>-worktrees`.
+    /// Supports `~/` expansion and optional `{repo}` placeholder (otherwise auto-namespaces `<baseDir>/<repo>-<hash8>/<slug>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dir: Option<String>,
+}
+
+/// Machine-wide `runtree` configuration (`~/.runtree/config.yaml` and optional `/etc/runtree/config.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineConfig {
+    #[serde(default)]
+    pub policy: PolicyConfig,
+    #[serde(default)]
+    pub limits: MachineLimitsConfig,
+    #[serde(default)]
+    pub runtime: MachineRuntimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<OpenPreferencesConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<MachineRoutingDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<MachineWorktreeConfig>,
 }
 
 /// Declarative machine/environment prerequisite verified by `runtree doctor --services`.
@@ -1131,9 +1215,12 @@ pub struct RoutingGlobalConfig {
     /// Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// External public origin (supports optional `{port}` placeholder for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.
+    /// External public origin (supports optional `{port}` and `{host}` placeholders for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// Wildcard public preview domain suffix (e.g. `"preview.example.test"`). Mints single-label `<flattened>.<publicDomain>` HTTPS preview origins for every proxy-routed service. `RUNTREE_PUBLIC_DOMAIN` takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_domain: Option<String>,
     /// Worktree slug eligible for external fallback routing (default: main worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_worktree: Option<String>,
@@ -1159,6 +1246,7 @@ impl Default for RoutingGlobalConfig {
             port: None,
             bind: None,
             public_url: None,
+            public_domain: None,
             default_worktree: None,
             cert: None,
             key: None,
@@ -1186,9 +1274,6 @@ impl RoutingGlobalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorktreeHooksConfig {
-    /// Parent directory for `runtree wt new` worktrees (defaults to `../<repo>-worktrees`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_dir: Option<String>,
     /// Automatically apply missing filesystem setup on `runtree start` before loading `.env` files (default `true`; opt out per-run with `--no-setup`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_hydrate: bool,
@@ -1218,7 +1303,6 @@ pub struct WorktreeHooksConfig {
 impl Default for WorktreeHooksConfig {
     fn default() -> Self {
         Self {
-            base_dir: None,
             auto_hydrate: true,
             setup_timeout: default_worktree_setup_timeout(),
             copy: Vec::new(),
