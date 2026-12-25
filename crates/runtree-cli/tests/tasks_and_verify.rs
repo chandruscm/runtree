@@ -3076,7 +3076,13 @@ host = url.hostname
 with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
     req = f"GET /check HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
     s.sendall(req.encode())
-    resp = s.recv(4096).decode("utf-8", errors="replace")
+    chunks = []
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    resp = b"".join(chunks).decode("utf-8", errors="replace")
 assert "HAS_PT" in resp, f"expected CANARY_PASSTHROUGH in service env, got: {resp}"
 print(f"EXEC_OUT_PT {sec}", flush=True)
 print(f"EXEC_ERR_PT {sec}", file=sys.stderr, flush=True)
