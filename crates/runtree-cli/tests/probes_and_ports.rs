@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::Value;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
@@ -128,11 +130,7 @@ while running:
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    common::free_port()
 }
 
 #[test]
@@ -597,10 +595,7 @@ with Server(("127.0.0.1", int(os.environ["PORT"])), Handler) as s:
     )
     .unwrap();
 
-    let proxy_port = {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let proxy_port = free_port();
 
     fs::write(
         repo.join("runtree.yaml"),
@@ -912,10 +907,7 @@ with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
     )
     .unwrap();
 
-    let proxy_port = {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let proxy_port = free_port();
 
     fs::write(
         repo.join("runtree.yaml"),

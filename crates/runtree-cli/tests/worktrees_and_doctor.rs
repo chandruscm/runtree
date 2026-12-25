@@ -59,6 +59,9 @@ defaultPreset: dev
     );
     let output = Command::new("/bin/sh")
         .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &state)
         .args(["-c", &command, "sh"])
         .arg(runtree_bin())
         .arg(&state)
@@ -377,7 +380,7 @@ defaultPreset: local
     run_git(&repo, &["commit", "-m", "init"]);
 
     // Create worktree and exercise the removal hook below.
-    let wt_new = Command::new(runtree_bin())
+    let wt_new = runtree_cmd(&tmp.path().join("test-home"))
         .args(["wt", "new", "feat/auth-db", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &home)
@@ -394,7 +397,7 @@ defaultPreset: local
     //    verify `[pgmock]` and `[worker]` logs stream, then stop cleanly via SIGTERM!
     use std::io::BufRead as _;
     use std::process::Stdio;
-    let mut raw_fg = Command::new(runtree_bin())
+    let mut raw_fg = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "--foreground", "-w", "feat-auth-db", "-p", "local"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &home)
@@ -419,7 +422,7 @@ defaultPreset: local
     let mut live_db_port: Option<String> = None;
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let env_out = Command::new(runtree_bin())
+        let env_out = runtree_cmd(&tmp.path().join("test-home"))
             .args([
                 "env",
                 "worker",
@@ -483,7 +486,7 @@ defaultPreset: local
     );
 
     // 3. Remove worktree `feat-auth-db` -> verifies templated `preRemove` cleanup hook runs!
-    let wt_rm = Command::new(runtree_bin())
+    let wt_rm = runtree_cmd(&tmp.path().join("test-home"))
         .args(["wt", "rm", "feat-auth-db", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &home)
@@ -503,7 +506,7 @@ defaultPreset: local
     );
 
     // 4. Clean daemon shutdown
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&tmp.path().join("test-home"))
         .args(["daemon", "stop", "--json"])
         .env("RUNTREE_HOME", &home)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -822,7 +825,7 @@ defaultPreset: local
         fake_bin.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
     );
-    let doc_out = Command::new(runtree_bin())
+    let doc_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["doctor", "--services", "--json"])
         .current_dir(&repo)
         .env("PATH", &custom_path)
@@ -852,8 +855,12 @@ defaultPreset: local
 
 #[test]
 fn e2e_v8_doctor_ok_parity_allow_missing_env_env_exclude_lints_and_post_verify() {
+    let tmp = TempDir::new().unwrap();
     // 1. `--help` top lines surface `runtree docs`
-    let help_out = Command::new(runtree_bin()).arg("--help").output().unwrap();
+    let help_out = runtree_cmd(&tmp.path().join("test-home"))
+        .arg("--help")
+        .output()
+        .unwrap();
     assert!(help_out.status.success());
     let help_head: String = String::from_utf8_lossy(&help_out.stdout)
         .lines()
@@ -865,7 +872,6 @@ fn e2e_v8_doctor_ok_parity_allow_missing_env_env_exclude_lints_and_post_verify()
         "expected `runtree docs` discoverable at top of --help, got:\n{help_head}"
     );
 
-    let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("v8repo");
     let state_dir = tmp.path().join("state");
     let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
@@ -983,7 +989,7 @@ defaultPreset: local
     run_git(&repo, &["commit", "-m", "init"]);
 
     // 2. `doctor -p staging --json` exits unsuccessfully and reports `"ok": false`.
-    let doc_stg = Command::new(runtree_bin())
+    let doc_stg = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1005,7 +1011,7 @@ defaultPreset: local
 
     // 3. `doctor --services --json` (default local) reports `configWarnings` for `$${` inside `interpolate: false`
     //    AND `services[].status == "ok"`
-    let doc_local = Command::new(runtree_bin())
+    let doc_local = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1035,7 +1041,7 @@ defaultPreset: local
     assert_eq!(doc_local_v["checks"]["services"][0]["status"], "ok");
 
     // 4. `start -p staging --allow-missing-env` requires `--dry-run`.
-    let bad_flag = Command::new(runtree_bin())
+    let bad_flag = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1052,7 +1058,7 @@ defaultPreset: local
 
     // 5. `start -p staging --dry-run --allow-missing-env --compact --json` succeeds without `.env.staging`,
     //    reports missingRequiredEnvFiles/Vars, shadowing warning, `web` envExclude, and `--yes` in `nextActions`!
-    let dry_stg = Command::new(runtree_bin())
+    let dry_stg = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1103,7 +1109,7 @@ defaultPreset: local
     );
 
     // 6. Live `start -p local --json`: executes `verify.post-workspace` (POST + JSON body + `$exists`/`$nonEmpty`/`$contains`/`$ne`).
-    let start_ok = Command::new(runtree_bin())
+    let start_ok = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1126,7 +1132,7 @@ defaultPreset: local
     assert_eq!(start_v["verifyResults"][0]["ok"], true);
 
     // 7. Clean shutdown
-    let stop_all = Command::new(runtree_bin())
+    let stop_all = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1138,7 +1144,7 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(stop_all.status.success());
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1220,7 +1226,7 @@ defaultPreset: local
     assert!(!ext_wt.join("backend/.env").exists());
 
     // 2. `start --dry-run --json` previews hydration without mutating disk
-    let dry_out = Command::new(runtree_bin())
+    let dry_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1242,7 +1248,7 @@ defaultPreset: local
     assert!(!ext_wt.join(".env").exists(), "dry-run must not copy files");
 
     // 3. First `runtree start` auto-hydrates BEFORE resolving `.env` files!
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1290,7 +1296,7 @@ defaultPreset: local
 
     // Verify service received env vars from the freshly copied `.env` & `backend/.env`!
     std::thread::sleep(std::time::Duration::from_millis(250));
-    let logs_out = Command::new(runtree_bin())
+    let logs_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1309,7 +1315,7 @@ defaultPreset: local
     );
 
     // Existing destinations are preserved.
-    let setup_hit = Command::new(runtree_bin())
+    let setup_hit = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1326,7 +1332,7 @@ defaultPreset: local
 
     // 5. Local edit to `.env` is preserved unless `--force` is passed
     fs::write(ext_wt.join(".env"), "MAIN_FLAG=local_override\n").unwrap();
-    let skip_copy = Command::new(runtree_bin())
+    let skip_copy = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1354,7 +1360,7 @@ defaultPreset: local
         "MAIN_FLAG=local_override\n"
     );
 
-    let force_copy = Command::new(runtree_bin())
+    let force_copy = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1375,7 +1381,7 @@ defaultPreset: local
     );
 
     // 6. Worktree-local `init --agents-only` and `doctor` write & check inside `ext_wt` (NOT `main`!)
-    let init_wt = Command::new(runtree_bin())
+    let init_wt = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1398,7 +1404,7 @@ defaultPreset: local
         "init --agents-only inside a linked worktree must NOT dirty main!"
     );
 
-    let doc_wt = Command::new(runtree_bin())
+    let doc_wt = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1421,7 +1427,7 @@ defaultPreset: local
     );
 
     // 7. Stop cleanly
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1489,7 +1495,7 @@ defaultPreset: local
     );
 
     // Start service in `feat-vanish`
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1505,7 +1511,7 @@ defaultPreset: local
     fs::remove_dir_all(&vanish_wt).unwrap();
 
     // 1. `wt gc --dry-run --json` detects the vanished worktree and its orphan panes
-    let gc_dry = Command::new(runtree_bin())
+    let gc_dry = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1525,7 +1531,7 @@ defaultPreset: local
     assert!(gc_dry_json["orphans"][0]["orphanPanes"].as_u64().unwrap() >= 1);
 
     // 2. Live `wt gc --prune-git --json` stops orphan panes, runs `postRemove`, frees slot, prunes git
-    let gc_run = Command::new(runtree_bin())
+    let gc_run = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1555,7 +1561,7 @@ defaultPreset: local
     );
 
     // 3. Verify daemon has 0 panes left
-    let d_status = Command::new(runtree_bin())
+    let d_status = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1623,7 +1629,7 @@ worktree:
 
     // Seed a clean linked checkout when CoW is available.
     let wt_base = tmp.path().join("wts");
-    let new_clean = Command::new(runtree_bin())
+    let new_clean = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "wt",
             "new",
@@ -1655,7 +1661,7 @@ worktree:
     }
 
     // 2. Create dirty linked worktree (must be protected by `wt gc --stale`)
-    let new_dirty = Command::new(runtree_bin())
+    let new_dirty = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "wt",
             "new",
@@ -1674,7 +1680,7 @@ worktree:
     fs::write(wt_dirty_path.join("uncommitted.txt"), "wip").unwrap();
 
     // 3. `wt list --disk --json` reports per-worktree apparent & allocated bytes + hydration timestamp
-    let list_disk = Command::new(runtree_bin())
+    let list_disk = runtree_cmd(&tmp.path().join("test-home"))
         .args(["wt", "list", "--disk", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1696,7 +1702,7 @@ worktree:
     assert!(list_v["totalApparentBytes"].as_u64().unwrap() > 0);
 
     // 4. `wt gc --stale 0s --dry-run --json` selects feat-clean and protects feat-dirty
-    let gc_dry = Command::new(runtree_bin())
+    let gc_dry = runtree_cmd(&tmp.path().join("test-home"))
         .args(["wt", "gc", "--stale", "0s", "--dry-run", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1723,7 +1729,7 @@ worktree:
     assert!(wt_clean_path.is_dir(), "dry-run must not remove feat-clean");
 
     // 5. Real `wt gc --stale 0s --json` removes feat-clean (running preRemove) and preserves feat-dirty
-    let gc_live = Command::new(runtree_bin())
+    let gc_live = runtree_cmd(&tmp.path().join("test-home"))
         .args(["wt", "gc", "--stale", "0s", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1819,7 +1825,7 @@ services:
     );
 
     // 2. Compact output returns single-line minified JSON including gitVisibility
-    let compact_raw = Command::new(runtree_bin())
+    let compact_raw = runtree_cmd(&state)
         .current_dir(&linked_wt)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([

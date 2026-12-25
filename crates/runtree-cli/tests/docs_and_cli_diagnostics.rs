@@ -374,6 +374,8 @@ fn docs_and_schema_discovery_suggestions_and_top_level_schema_redirect() {
         .arg("--schema")
         .current_dir(tmp.path())
         .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &state)
         .output()
         .unwrap();
     assert_eq!(top_text.status.code(), Some(2));
@@ -387,6 +389,8 @@ fn docs_and_schema_discovery_suggestions_and_top_level_schema_redirect() {
         .args(["--schema", "--json"])
         .current_dir(tmp.path())
         .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &state)
         .output()
         .unwrap();
     assert_eq!(top_json.status.code(), Some(2));
@@ -623,4 +627,45 @@ services:
                 .contains("PORT_IN_USE")),
         "expected compact CONFIG warning for fixedPortWorktreeHazard: {compact_v}"
     );
+}
+
+#[test]
+fn docs_schema_fields_only_resolves_machine_and_personal_defs() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+
+    // `OpenPreferencesConfig` lives in personal/machine schemas (not project schema).
+    let open_out = run_runtree(
+        tmp.path(),
+        &state,
+        &["docs", "--schema", "OpenPreferencesConfig", "--fields-only"],
+    );
+    assert_eq!(
+        open_out.status.code(),
+        Some(0),
+        "OpenPreferencesConfig --fields-only failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&open_out.stdout),
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    let open_stdout = String::from_utf8_lossy(&open_out.stdout);
+    assert!(open_stdout.contains("trustedSchemes"), "{open_stdout}");
+    assert!(open_stdout.contains("schemes"), "{open_stdout}");
+    assert!(open_stdout.contains("apps"), "{open_stdout}");
+
+    // `PolicyConfig` lives in machine schema and references `ConfirmMode`.
+    let policy_out = run_runtree(
+        tmp.path(),
+        &state,
+        &["docs", "--schema", "PolicyConfig", "--fields-only"],
+    );
+    assert_eq!(
+        policy_out.status.code(),
+        Some(0),
+        "PolicyConfig --fields-only failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&policy_out.stdout),
+        String::from_utf8_lossy(&policy_out.stderr)
+    );
+    let policy_stdout = String::from_utf8_lossy(&policy_out.stdout);
+    assert!(policy_stdout.contains("confirmMode"), "{policy_stdout}");
 }

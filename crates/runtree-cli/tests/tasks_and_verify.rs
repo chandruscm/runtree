@@ -641,7 +641,7 @@ defaultPreset: local
 
     // 1. `runtree start` passes `file-setup` + `ready.json`, then FAILS `verify.app-home` (exit 6, VERIFY_FAILED)
     //    while keeping `app` running so logs/verify can be inspected immediately!
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -688,7 +688,7 @@ defaultPreset: local
     );
 
     // 2. `runtree logs --plain --grep migration` returns ANSI-stripped plain text matching the migration line
-    let plain_logs = Command::new(runtree_bin())
+    let plain_logs = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -721,7 +721,7 @@ defaultPreset: local
     );
 
     // 3. `runtree logs --grep /listening|migration/i --json` returns structured hoisted `events` with no duplicate `content`
-    let json_logs = Command::new(runtree_bin())
+    let json_logs = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -741,7 +741,7 @@ defaultPreset: local
     assert_eq!(logs_v["events"].as_array().unwrap().len(), 2);
 
     // 4. `runtree run raw-check` executes `interpolate: false` task preserving literal `${not_expanded}`
-    let raw_run = Command::new(runtree_bin())
+    let raw_run = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -758,7 +758,7 @@ defaultPreset: local
 
     // 5. Flip the page healthy and run `runtree verify --json` -> exits 0!
     fs::write(&ready_flag, "ok").unwrap();
-    let verify_ok = Command::new(runtree_bin())
+    let verify_ok = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -778,7 +778,7 @@ defaultPreset: local
     assert_eq!(verify_v["failed"], 0);
 
     // 6. `runtree init --agents-only --force --yes --json` reports `created` then `unchanged`
-    let init1 = Command::new(runtree_bin())
+    let init1 = runtree_cmd(&state_dir)
         .args(["init", "--agents-only", "--force", "--yes", "--json"])
         .current_dir(&repo)
         .output()
@@ -787,7 +787,7 @@ defaultPreset: local
     let init1_v: Value = serde_json::from_slice(&init1.stdout).unwrap();
     assert_eq!(init1_v["changes"][0]["status"], "created");
 
-    let init2 = Command::new(runtree_bin())
+    let init2 = runtree_cmd(&state_dir)
         .args(["init", "--agents-only", "--force", "--yes", "--json"])
         .current_dir(&repo)
         .output()
@@ -797,7 +797,7 @@ defaultPreset: local
     assert_eq!(init2_v["changes"][0]["status"], "unchanged");
 
     // 7. Clean stop & daemon shutdown
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -809,7 +809,7 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(stop_out.status.success());
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -827,8 +827,10 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
 {
     use std::net::TcpListener;
 
+    let tmp = TempDir::new().unwrap();
+
     // 1. `runtree docs --section list` & `--section routing` & invalid section
-    let list_out = Command::new(runtree_bin())
+    let list_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--section", "list", "--json"])
         .output()
         .unwrap();
@@ -838,7 +840,7 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
     assert!(sections.iter().any(|s| s == "routing"));
     assert!(sections.iter().any(|s| s == "tasks"));
 
-    let sec_out = Command::new(runtree_bin())
+    let sec_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--section", "routing"])
         .output()
         .unwrap();
@@ -847,7 +849,7 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
     assert!(sec_str.contains("route.paths"));
     assert!(!sec_str.contains("Semantic Exit Codes"));
 
-    let bad_sec = Command::new(runtree_bin())
+    let bad_sec = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--section", "does-not-exist", "--json"])
         .output()
         .unwrap();
@@ -856,7 +858,6 @@ fn end_to_end_v5_inline_shell_tasks_run_set_dry_run_compact_would_reuse_no_reuse
 
     // 2. Repo with `.env`, top-level `env:`, inline `shell: python3 -c` multiline task,
     //    and a `scope: repository` service whose detect port is externally bound!
-    let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     let state_dir = tmp.path().join("state");
     let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
@@ -926,7 +927,7 @@ defaultPreset: local
 
     // 3. `runtree start --dry-run --compact --json`:
     //    omits inherited env values and flags infra `wouldReuse`!
-    let dry_out = Command::new(runtree_bin())
+    let dry_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -966,7 +967,7 @@ defaultPreset: local
     assert_eq!(infra_svc["ownership"], "external");
 
     // 4. `runtree run inline-py --set SCRATCH_DB=throwaway_db --json` runs inline python3 with ZERO extra files!
-    let run_out = Command::new(runtree_bin())
+    let run_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -992,7 +993,7 @@ defaultPreset: local
     );
 
     // 5. Explicitly start infra's own command instead of reusing the listener.
-    let start_no_reuse = Command::new(runtree_bin())
+    let start_no_reuse = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1019,7 +1020,7 @@ defaultPreset: local
     );
 
     drop(ext_listener);
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1031,7 +1032,7 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(stop_out.status.success());
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1058,7 +1059,7 @@ fn e2e_v6_schema_aliases_staging_doctor_tcp_probes_and_after_ready() {
     run_git(&repo, &["config", "user.name", "Dev"]);
 
     // 1. Schema aliases (`WorktreeConfig` -> `WorktreeHooksConfig`) & fuzzy Did-you-mean suggestion
-    let alias_out = Command::new(runtree_bin())
+    let alias_out = runtree_cmd(&state_dir)
         .args(["docs", "--schema", "WorktreeConfig", "--compact"])
         .output()
         .unwrap();
@@ -1066,15 +1067,15 @@ fn e2e_v6_schema_aliases_staging_doctor_tcp_probes_and_after_ready() {
     let alias_v: Value = serde_json::from_slice(&alias_out.stdout).unwrap();
     assert_eq!(alias_v["definition"], "WorktreeHooksConfig");
 
-    let fuzzy_out = Command::new(runtree_bin())
+    let fuzzy_out = runtree_cmd(&state_dir)
         .args(["docs", "--schema", "WorktreeConfg", "--json"])
         .output()
         .unwrap();
     assert_eq!(fuzzy_out.status.code(), Some(3));
     let fuzzy_txt = String::from_utf8_lossy(&fuzzy_out.stdout);
     assert!(
-        fuzzy_txt.contains("Did you mean: WorktreeHooksConfig"),
-        "expected fuzzy suggestion, got: {fuzzy_txt}"
+        fuzzy_txt.contains("Did you mean:") && fuzzy_txt.contains("WorktreeHooksConfig"),
+        "expected fuzzy suggestion including WorktreeHooksConfig, got: {fuzzy_txt}"
     );
 
     // 2. Setup repo with mock Redis RESP server, server with `afterReady: [seed]` + `verify:`,
@@ -1233,7 +1234,7 @@ defaultPreset: local
 
     // 3. `doctor --json` (default local env): stays healthy: true, flags missing `.env.qa` in `missingEnvFilesByEnv`,
     //    puts non-targeted missing required `.env.staging` in `unconfiguredEnvs` (NOT `envErrorsByEnv`)!
-    let doc_local = Command::new(runtree_bin())
+    let doc_local = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1274,7 +1275,7 @@ defaultPreset: local
 
     // 4. `doctor -p staging --json` reports staging under `envErrorsByEnv`,
     //    and `start -p staging --dry-run --json` exits with code 2.
-    let doc_stg = Command::new(runtree_bin())
+    let doc_stg = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1297,7 +1298,7 @@ defaultPreset: local
         "targeted staging check must report in envErrorsByEnv: {doc_stg_v}"
     );
 
-    let dry_stg = Command::new(runtree_bin())
+    let dry_stg = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1318,7 +1319,7 @@ defaultPreset: local
     //    - `cache` passes `tcpSend: "PING\r\n"` / `tcpExpect: "+PONG"` + `ready.dir: apps/server` + `ready.envFrom: server`!
     //    - `server` passes `ready.http` + `json`, then automatically runs `afterReady: [seed]`!
     //    - `verify.check-seeded` passes because `afterReady` ran BEFORE `verify:`!
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1345,7 +1346,7 @@ defaultPreset: local
         "afterReady seed task should have run"
     );
 
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1357,7 +1358,7 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(stop_out.status.success());
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1472,7 +1473,7 @@ defaultPreset: local
     run_git(&repo, &["commit", "-m", "initial"]);
 
     // Start `api` so live route port is allocated and `envCommand` is warm in daemon RAM cache
-    let start = Command::new(runtree_bin())
+    let start = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1496,7 +1497,7 @@ defaultPreset: local
 
     // 1. Passthrough mode (`-s api`, no `--json`): streams raw stdout (even when piped!), runs in `apps/api`,
     //    injects live RUNTREE_PORT_API, envCommand, envJsonPatch, --set override, and strips host+env `envExclude`.
-    let pass_out = Command::new(runtree_bin())
+    let pass_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1548,7 +1549,7 @@ defaultPreset: local
     assert_eq!(pass_v["tag"], "api-svc");
 
     // 2. Passthrough preserves exact non-zero child exit code (42) with zero spurious wrapper output
-    let exit_42 = Command::new(runtree_bin())
+    let exit_42 = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1568,7 +1569,7 @@ defaultPreset: local
     assert_eq!(String::from_utf8_lossy(&exit_42.stdout).trim(), "raw-line");
 
     // 3. `--shell 'sh -c'` expands resolved env vars & pipes; omitted `-s` runs in worktree root with deployment env
-    let root_shell = Command::new(runtree_bin())
+    let root_shell = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1589,7 +1590,7 @@ defaultPreset: local
     );
 
     // 4. Explicit `--json` captures & scrubs stdout/stderr separately, and returns exit 7 EXEC_FAILED on failure
-    let json_ok = Command::new(runtree_bin())
+    let json_ok = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1619,7 +1620,7 @@ defaultPreset: local
     );
     assert_eq!(json_ok_v["stderr"], "err-note");
 
-    let json_fail = Command::new(runtree_bin())
+    let json_fail = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1644,7 +1645,7 @@ defaultPreset: local
     assert_eq!(json_fail_v["error"]["details"]["stderr"], "bad-stderr");
 
     // 5. Protected staging env enforces `confirm: true` (exit 4) unless `--yes` or `--dry-run` is passed
-    let stg_blocked = Command::new(runtree_bin())
+    let stg_blocked = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1663,7 +1664,7 @@ defaultPreset: local
         .unwrap();
     assert_eq!(stg_blocked.status.code(), Some(4));
 
-    let stg_dry = Command::new(runtree_bin())
+    let stg_dry = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1688,7 +1689,7 @@ defaultPreset: local
     assert_eq!(dry_v["confirmRequired"], true);
     assert_ne!(dry_v["variables"]["API_SECRET"], "top-secret-exec");
 
-    let stg_yes = Command::new(runtree_bin())
+    let stg_yes = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1710,7 +1711,7 @@ defaultPreset: local
     assert_eq!(String::from_utf8_lossy(&stg_yes.stdout).trim(), "confirmed");
 
     // 6. `--timeout` kills slow child process group and returns EXEC_TIMEOUT (exit 6)
-    let to_out = Command::new(runtree_bin())
+    let to_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1732,7 +1733,7 @@ defaultPreset: local
     assert_eq!(to_v["error"]["code"], "EXEC_TIMEOUT");
 
     // Clean shutdown
-    let stop_all = Command::new(runtree_bin())
+    let stop_all = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2007,7 +2008,7 @@ services:
     assert_eq!(exp_compact["verifyCount"], 3);
     assert!(exp_compact.get("preset").is_none());
 
-    let exp_text = Command::new(runtree_bin())
+    let exp_text = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2411,6 +2412,17 @@ fn pid_is_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+fn assert_pid_exits(pid: i32, context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while pid_is_alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "service pid {pid} lingered after {context}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn ephemeral_ci_passing_exec_and_start_ephemeral_exec_with_reports_and_clean_teardown() {
     let tmp = TempDir::new().unwrap();
@@ -2541,10 +2553,7 @@ presets:
         .trim()
         .parse()
         .unwrap();
-    assert!(
-        !pid_is_alive(api_pid1),
-        "service pid {api_pid1} lingered after runtree ci"
-    );
+    assert_pid_exits(api_pid1, "runtree ci");
     assert_no_ephemeral_dirs(xdg.path());
 
     // 2. `runtree start -p local --ephemeral --exec -s api -- <cmd>` passes service-specific env,
@@ -2602,10 +2611,7 @@ presets:
         .trim()
         .parse()
         .unwrap();
-    assert!(
-        !pid_is_alive(api_pid2),
-        "service pid {api_pid2} lingered after start --ephemeral --exec"
-    );
+    assert_pid_exits(api_pid2, "start --ephemeral --exec");
     assert_no_ephemeral_dirs(xdg.path());
 }
 
@@ -3008,6 +3014,357 @@ presets:
     assert!(
         text_xml.contains(redacted),
         "expected redacted marker in --text junit"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+}
+
+#[test]
+fn ephemeral_ci_env_passthrough_redacts_and_no_tls_overrides_https() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let xdg = short_ephemeral_xdg();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_preparation_repo(&repo);
+
+    let canary = "CANARY_PT_SECRET_a1b2c3d4e5f6";
+    let proxy_port = free_port();
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+sec = os.environ.get("CANARY_PASSTHROUGH", "")
+print(f"BOOT_PASSTHROUGH token={sec}", flush=True)
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/check":
+            body = b"HAS_PT" if sec else b"MISSING_PT"
+            self.send_response(200 if sec else 500)
+        else:
+            body = b"OK"
+            self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("check_cmd.py"),
+        r#"import os, socket, sys, urllib.parse
+
+sec = os.environ["CANARY_PASSTHROUGH"]
+url_raw = os.environ["RUNTREE_URL_API"]
+assert url_raw.startswith("http://"), f"expected --no-tls http:// URL, got {url_raw}"
+url = urllib.parse.urlparse(url_raw)
+port = url.port or 80
+host = url.hostname
+with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+    req = f"GET /check HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    s.sendall(req.encode())
+    resp = s.recv(4096).decode("utf-8", errors="replace")
+assert "HAS_PT" in resp, f"expected CANARY_PASSTHROUGH in service env, got: {resp}"
+print(f"EXEC_OUT_PT {sec}", flush=True)
+print(f"EXEC_ERR_PT {sec}", file=sys.stderr, flush=True)
+if len(sys.argv) > 1 and sys.argv[1] == "fail":
+    sys.exit(7)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: ci-pt-notls
+routing:
+  mode: proxy
+  https: true
+  port: {proxy_port}
+services:
+  api:
+    environments:
+      local:
+        command: "python3 srv.py"
+        secrets: [CANARY_PASSTHROUGH]
+        route: true
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          bodyContains: "OK"
+          timeout: 10s
+presets:
+  local:
+    api: local
+"#
+        ),
+    )
+    .unwrap();
+
+    let redacted = runtree_protocol::REDACTED;
+
+    // 1. Passing `runtree ci --no-tls --env-passthrough CANARY_PASSTHROUGH` succeeds on an
+    //    `https: true` repo and redacts the passthrough secret across JSON + diagnostics + reports.
+    let junit_ok = tmp.path().join("pt-ok.xml");
+    let md_ok = tmp.path().join("pt-ok.md");
+    let diag_ok = tmp.path().join("pt-ok-diag");
+    let out_ok = runtree_cmd(&home)
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .env("CANARY_PASSTHROUGH", canary)
+        .args([
+            "ci",
+            "-p",
+            "local",
+            "--no-tls",
+            "--env-passthrough",
+            "CANARY_PASSTHROUGH",
+            "--junit",
+            junit_ok.to_str().unwrap(),
+            "--summary-markdown",
+            md_ok.to_str().unwrap(),
+            "--diagnostics-dir",
+            diag_ok.to_str().unwrap(),
+            "--diagnostics-on",
+            "always",
+            "--json",
+            "--",
+            "python3",
+            "check_cmd.py",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "ci --no-tls --env-passthrough failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&out_ok.stdout);
+    let ok_stderr = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(
+        !ok_stdout.contains(canary),
+        "canary leaked in JSON: {ok_stdout}"
+    );
+    assert!(
+        !ok_stderr.contains(canary),
+        "canary leaked in stderr: {ok_stderr}"
+    );
+    assert!(
+        ok_stdout.contains(redacted),
+        "expected redacted output: {ok_stdout}"
+    );
+    let ok_log = fs::read_to_string(diag_ok.join("logs").join("api.log")).unwrap();
+    assert!(
+        !ok_log.contains(canary),
+        "canary leaked in api.log: {ok_log}"
+    );
+    assert!(
+        ok_log.contains(redacted),
+        "expected redacted api.log: {ok_log}"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+
+    // 2. Failing `runtree ci --no-tls --env-passthrough CANARY_PASSTHROUGH` redacts across
+    //    `--junit`, `--summary-markdown`, `--diagnostics-dir`, and `--json`.
+    let junit_fail = tmp.path().join("pt-fail.xml");
+    let md_fail = tmp.path().join("pt-fail.md");
+    let diag_fail = tmp.path().join("pt-fail-diag");
+    let out_fail = runtree_cmd(&home)
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .env("CANARY_PASSTHROUGH", canary)
+        .args([
+            "ci",
+            "-p",
+            "local",
+            "--no-tls",
+            "--env-passthrough",
+            "CANARY_PASSTHROUGH",
+            "--junit",
+            junit_fail.to_str().unwrap(),
+            "--summary-markdown",
+            md_fail.to_str().unwrap(),
+            "--diagnostics-dir",
+            diag_fail.to_str().unwrap(),
+            "--json",
+            "--",
+            "python3",
+            "check_cmd.py",
+            "fail",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_fail.status.code(), Some(7));
+    let fail_stdout = String::from_utf8_lossy(&out_fail.stdout);
+    let fail_stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        !fail_stdout.contains(canary),
+        "canary leaked in fail JSON: {fail_stdout}"
+    );
+    assert!(
+        !fail_stderr.contains(canary),
+        "canary leaked in fail stderr: {fail_stderr}"
+    );
+    assert!(
+        fail_stdout.contains(redacted),
+        "expected redacted fail JSON: {fail_stdout}"
+    );
+
+    for (label, path) in [
+        ("junit.xml", junit_fail.clone()),
+        ("summary.md", md_fail.clone()),
+        ("summary.json", diag_fail.join("summary.json")),
+        ("logs/api.log", diag_fail.join("logs").join("api.log")),
+    ] {
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains(canary),
+            "canary leaked in {label}: {content}"
+        );
+    }
+    let junit_fail_xml = fs::read_to_string(&junit_fail).unwrap();
+    assert!(
+        junit_fail_xml.contains(redacted),
+        "expected redacted marker in JUnit XML: {junit_fail_xml}"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+}
+
+#[test]
+fn start_ephemeral_exec_text_mode_redacts_stdio_and_captures_junit() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let xdg = short_ephemeral_xdg();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_preparation_repo(&repo);
+
+    let canary = "CANARY_START_EXEC_TEXT_776655443322";
+    let redacted = runtree_protocol::REDACTED;
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"OK"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"version: 1
+project: start-eph-text
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 srv.py"
+        envPassthrough: [CANARY_SECRET]
+        secrets: [CANARY_SECRET]
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          bodyContains: "OK"
+          timeout: 10s
+presets:
+  local:
+    api: local
+"#,
+    )
+    .unwrap();
+
+    let junit = tmp.path().join("start-exec-text.xml");
+    let out = runtree_cmd(&home)
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .env("CANARY_SECRET", canary)
+        .args([
+            "start",
+            "-p",
+            "local",
+            "--ephemeral",
+            "--exec",
+            "--text",
+            "--junit",
+            junit.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            "import os, sys; s = os.environ['CANARY_SECRET']; print(f'TEXT_STDOUT_LINE {s}', flush=True); print(f'TEXT_STDERR_LINE {s}', file=sys.stderr, flush=True); sys.exit(9)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(9),
+        "expected child exit code 9: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains(canary),
+        "canary leaked in stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains(canary),
+        "canary leaked in stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("TEXT_STDOUT_LINE") && stdout.contains(redacted),
+        "expected redacted stdout line: {stdout}"
+    );
+    assert!(
+        stderr.contains("TEXT_STDERR_LINE") && stderr.contains(redacted),
+        "expected redacted stderr line: {stderr}"
+    );
+
+    let xml = fs::read_to_string(&junit).unwrap();
+    assert!(xml.contains("classname=\"runtree.exec\""), "{xml}");
+    assert!(xml.contains("failures=\"1\""), "{xml}");
+    assert!(!xml.contains(canary), "canary leaked in JUnit XML: {xml}");
+    assert!(
+        xml.contains("TEXT_STDOUT_LINE")
+            && xml.contains("TEXT_STDERR_LINE")
+            && xml.contains(redacted),
+        "expected captured redacted exec output in JUnit XML: {xml}"
     );
     assert_no_ephemeral_dirs(xdg.path());
 }

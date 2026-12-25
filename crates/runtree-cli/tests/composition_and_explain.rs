@@ -1416,6 +1416,8 @@ pid, fd = pty.fork()
 if pid == 0:
     os.chdir(repo_dir)
     os.environ.pop("RUNTREE_DAEMON_SOCKET", None)
+    os.environ.pop("RUNTREE_HOME", None)
+    os.environ["HOME"] = state_dir
     os.execv(bin_path, [
         bin_path, "--state-dir", state_dir, "start", "-i",
         "backend=staging", "functions=testing", "--dry-run", "--json"
@@ -1448,6 +1450,9 @@ sys.exit(os.waitstatus_to_exitcode(status))
 "#;
     let pty_out = Command::new("python3")
         .env("TERM", "xterm")
+        .env("HOME", &state)
+        .env_remove("RUNTREE_HOME")
+        .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
             "-c",
             pty_script,
@@ -1485,6 +1490,8 @@ pid, fd = pty.fork()
 if pid == 0:
     os.chdir(repo_dir)
     os.environ.pop("RUNTREE_DAEMON_SOCKET", None)
+    os.environ.pop("RUNTREE_HOME", None)
+    os.environ["HOME"] = state_dir
     os.execv(bin_path, [
         bin_path, "--state-dir", state_dir, "start", "-i",
         "backend=staging", "functions=testing", "--dry-run", "--json"
@@ -1518,6 +1525,9 @@ sys.exit(os.waitstatus_to_exitcode(status))
 "#;
     let esc_out = Command::new("python3")
         .env("TERM", "xterm")
+        .env("HOME", &state)
+        .env_remove("RUNTREE_HOME")
+        .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
             "-c",
             esc_script,
@@ -1750,7 +1760,7 @@ services:
     .unwrap();
 
     // 1. --text overrides non-TTY auto-JSON and prints concise grouped overview
-    let text_out = Command::new(runtree_bin())
+    let text_out = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -1784,7 +1794,7 @@ services:
     assert!(!stdout.contains("services.web.environments.local.env.API_URLS"));
 
     // 2. --text --verbose includes per-field requirement paths
-    let verbose_out = Command::new(runtree_bin())
+    let verbose_out = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -1804,7 +1814,7 @@ services:
     assert!(verbose_stdout.contains("services.web.environments.local.env.API_URLS"));
 
     // 3. --compact emits single-line minified JSON without verbose requirement sites
-    let compact_raw = Command::new(runtree_bin())
+    let compact_raw = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -1847,7 +1857,7 @@ services:
     assert!(compact_json["services"]["db"].get("waitsFor").is_none());
 
     // 4. --text conflicts with --json
-    let conflict = Command::new(runtree_bin())
+    let conflict = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args(["--text", "--json", "explain", "web=local"])
@@ -1928,7 +1938,7 @@ services:
     );
 
     // 2. `runtree inspect design --compact --json` emits minified summary
-    let compact_raw = Command::new(runtree_bin())
+    let compact_raw = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -1949,7 +1959,7 @@ services:
     assert_eq!(compact_val["mode"], "design");
 
     // 3. `runtree --text inspect` emits concise human design review
-    let text_out = Command::new(runtree_bin())
+    let text_out = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args(["--state-dir", state.to_str().unwrap(), "--text", "inspect"])
@@ -1979,7 +1989,7 @@ services:
     assert_eq!(cfg["layers"].as_array().unwrap().len(), 2);
 
     // 5. `runtree --text inspect config --service api --env local` emits YAML with layers header
-    let yaml_out = Command::new(runtree_bin())
+    let yaml_out = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2080,7 +2090,7 @@ services:
     );
 
     // Show startup order separately from services that need no process.
-    let text = Command::new(runtree_bin())
+    let text = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2166,7 +2176,7 @@ services:
     );
 
     // 1. Full dry-run --text shows pending hydration, exports, provenance-tagged env, redaction, and boundary.
-    let txt = Command::new(runtree_bin())
+    let txt = runtree_cmd(&state)
         .current_dir(&wt_repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2209,7 +2219,7 @@ services:
     );
 
     // 2. Compact dry-run --text omits full env listing.
-    let compact_txt = Command::new(runtree_bin())
+    let compact_txt = runtree_cmd(&state)
         .current_dir(&wt_repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2329,7 +2339,7 @@ services:
     assert!(err["error"]["hint"].as_str().unwrap().contains("--vs"));
 
     // Text diff highlights changed inputs AND unchanged .env.staging keys without leaking secrets.
-    let txt = Command::new(runtree_bin())
+    let txt = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2366,7 +2376,7 @@ services:
     assert!(!stdout.contains("diff-secret-canary"), "{stdout}");
 
     // --service api --all --text prints redacted values for unchanged keys.
-    let all_txt = Command::new(runtree_bin())
+    let all_txt = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2433,7 +2443,7 @@ services:
 
     // Closed stdout pipe exits 0 cleanly without panic.
     let (mut reader, writer) = std::io::pipe().unwrap();
-    let child = Command::new(runtree_bin())
+    let child = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2511,7 +2521,7 @@ services:
     .unwrap();
 
     // 1. explain --text and --compact --json without optional peers.
-    let exp_without = Command::new(runtree_bin())
+    let exp_without = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2530,7 +2540,7 @@ services:
         "{exp_without_txt}"
     );
 
-    let exp_with = Command::new(runtree_bin())
+    let exp_with = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2561,7 +2571,7 @@ services:
     );
 
     // 2. start --dry-run --text shows preserved envFile provenance without web, and selected provenance with web.
-    let dry_without = Command::new(runtree_bin())
+    let dry_without = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2626,7 +2636,7 @@ services:
     );
 
     // 4. inspect diff highlights APP_URL and PUBLIC_URL flipping between preserved .env and web origin/export.
-    let diff_out = Command::new(runtree_bin())
+    let diff_out = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2696,7 +2706,7 @@ services:
     )
     .unwrap();
 
-    let txt = Command::new(runtree_bin())
+    let txt = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([

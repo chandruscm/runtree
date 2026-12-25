@@ -1037,7 +1037,7 @@ defaultPreset: local
         (None, vec!["env", "worker", "--reveal", "--refresh-env"]),
         (None, vec!["start", "worker=local"]),
     ] {
-        let mut cmd = Command::new(runtree_bin());
+        let mut cmd = runtree_cmd(&state);
         cmd.current_dir(repo.path())
             .arg("--state-dir")
             .arg(&state)
@@ -1622,7 +1622,7 @@ defaultPreset: local
     .unwrap();
 
     // 1. Spawn persistent daemon via `--state-dir` WITHOUT custom_bin on PATH
-    let start_keeper = Command::new(runtree_bin())
+    let start_keeper = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1650,7 +1650,7 @@ defaultPreset: local
         custom_bin.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
     );
-    let start_runner = Command::new(runtree_bin())
+    let start_runner = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1701,7 +1701,7 @@ defaultPreset: local
 
     // 3. Start `crasher` (restart: on-failure, maxRestarts: 5) -> must fail fast (< 4s) with exit 7 + doctor hint!
     let t0 = std::time::Instant::now();
-    let start_crasher = Command::new(runtree_bin())
+    let start_crasher = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1736,7 +1736,7 @@ defaultPreset: local
 
     // The failed start rolls back its own panes. Stop both independent live runs.
     cli_json(&repo, &state_dir, &["stop", "keeper"], 0);
-    let stop_live = Command::new(runtree_bin())
+    let stop_live = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1749,7 +1749,7 @@ defaultPreset: local
         .unwrap();
     assert!(stop_live.status.success());
 
-    let stop_all = Command::new(runtree_bin())
+    let stop_all = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1770,7 +1770,7 @@ defaultPreset: local
     );
 
     // 5. Clean daemon shutdown inside `--state-dir`
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1797,7 +1797,7 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
     let _wd_guard = DaemonGuard::for_state_dir(&wd_state);
 
     let d1 = ChildGuard::new(
-        Command::new(runtree_bin())
+        runtree_cmd(&tmp.path().join("test-home"))
             .args(["--state-dir", wd_state.to_str().unwrap(), "__daemon"])
             .env("RUNTREE_DAEMON_WATCHDOG_MS", "150")
             .env("RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "0")
@@ -1811,7 +1811,7 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
     // Wait for winner daemon to bind socket
     let mut running = false;
     for _ in 0..30 {
-        let st = Command::new(runtree_bin())
+        let st = runtree_cmd(&tmp.path().join("test-home"))
             .args([
                 "--state-dir",
                 wd_state.to_str().unwrap(),
@@ -1832,7 +1832,7 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
     assert!(running, "expected primary daemon to start");
 
     // Second concurrent daemon on the same state dir must hit `flock` and exit 0 immediately!
-    let dup_out = Command::new(runtree_bin())
+    let dup_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["--state-dir", wd_state.to_str().unwrap(), "__daemon"])
         .output()
         .unwrap();
@@ -1842,7 +1842,7 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
     );
 
     // Winner must STILL be alive and serving status!
-    let st_after_dup = Command::new(runtree_bin())
+    let st_after_dup = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "--state-dir",
             wd_state.to_str().unwrap(),
@@ -1882,7 +1882,7 @@ fn e2e_v9_daemon_flock_socket_watchdog_idle_exit_and_ready_probe_pacing() {
     let _idle_guard = DaemonGuard::for_state_dir(&idle_state);
 
     let d_idle = ChildGuard::new(
-        Command::new(runtree_bin())
+        runtree_cmd(&tmp.path().join("test-home"))
             .args(["--state-dir", idle_state.to_str().unwrap(), "__daemon"])
             .env("RUNTREE_DAEMON_WATCHDOG_MS", "150")
             .env("RUNTREE_DAEMON_IDLE_TIMEOUT_SECS", "1")
@@ -1971,7 +1971,7 @@ defaultPreset: local
     run_git(&repo, &["commit", "-m", "init"]);
 
     let start_t0 = std::time::Instant::now();
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2002,7 +2002,7 @@ defaultPreset: local
         start_elapsed.as_millis()
     );
 
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2044,7 +2044,7 @@ defaultPreset: staging
     )
     .unwrap();
 
-    let out = Command::new(runtree_bin())
+    let out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2132,7 +2132,7 @@ services:
     .unwrap();
 
     let run_compact_raw = |args: &[&str], expected_code: i32| -> (String, Value) {
-        let out = Command::new(runtree_bin())
+        let out = runtree_cmd(&state)
             .current_dir(&repo)
             .env_remove("RUNTREE_DAEMON_SOCKET")
             .args(["--state-dir", state.to_str().unwrap()])

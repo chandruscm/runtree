@@ -291,7 +291,7 @@ defaultPreset: local
     fs::write(&shell, "#!/bin/sh\nprintf '%s' \"$PORT\"\n").unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
     for (flags, expected) in [(&[][..], port.as_str()), (&["--configured"][..], "3100")] {
-        let out = Command::new(runtree_bin())
+        let out = runtree_cmd(&state)
             .env("SHELL", &shell)
             .arg("--state-dir")
             .arg(&state)
@@ -442,7 +442,7 @@ defaultPreset: local
     let _daemon_guard = DaemonGuard::for_socket(&sock);
 
     // 1. Start the same selection as the local preset, in reverse order.
-    let s1 = Command::new(runtree_bin())
+    let s1 = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "web=local", "db=local", "-w", "main", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -460,7 +460,7 @@ defaultPreset: local
     );
 
     // 1b. Restart only `web` using uniform positional service syntax (`runtree restart web -w main`)
-    let rs_web = Command::new(runtree_bin())
+    let rs_web = runtree_cmd(&tmp.path().join("test-home"))
         .args(["restart", "web", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -476,7 +476,7 @@ defaultPreset: local
     assert!(rs_json["services"]["web"].is_object());
 
     // 2. Start `feat-a` in `local` simultaneously (reuses shared `db`!)
-    let s2 = Command::new(runtree_bin())
+    let s2 = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "-w", "feat-a", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -493,7 +493,7 @@ defaultPreset: local
     assert_eq!(db_action["action"], "reused");
 
     // 3. Verify `status --routes --json` and `daemon routes --json` list BOTH worktree hostnames!
-    let status_routes_out = Command::new(runtree_bin())
+    let status_routes_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["status", "--routes", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -504,7 +504,7 @@ defaultPreset: local
     assert!(status_routes_txt.contains("e2eapp.localhost"));
     assert!(status_routes_txt.contains("feat-a.e2eapp.localhost"));
 
-    let routes_out = Command::new(runtree_bin())
+    let routes_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["daemon", "routes", "--json"])
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -540,7 +540,7 @@ defaultPreset: local
     }
 
     // Verify logs command works cleanly with global `-w`
-    let logs_out = Command::new(runtree_bin())
+    let logs_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["logs", "web", "-w", "main", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -551,7 +551,7 @@ defaultPreset: local
 
     // 4. Test fail-fast SERVICE_EXITED (exit code 7, < 5s instead of 30s timeout, secrets scrubbed!)
     let crash_start = std::time::Instant::now();
-    let crash_out = Command::new(runtree_bin())
+    let crash_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "-w", "main", "-p", "broken", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -575,7 +575,7 @@ defaultPreset: local
     assert!(!crash_txt.contains("supersecret999"));
 
     // 4b. Test `ready: { command: "test -f .cmd_ready_ok" }` exec probe
-    let cmd_ready_out = Command::new(runtree_bin())
+    let cmd_ready_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "-w", "main", "-p", "cmdprobe", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -586,14 +586,14 @@ defaultPreset: local
         "cmdprobe failed: {}",
         String::from_utf8_lossy(&cmd_ready_out.stdout)
     );
-    let _ = Command::new(runtree_bin())
+    let _ = runtree_cmd(&tmp.path().join("test-home"))
         .args(["stop", "-w", "main", "-p", "cmdprobe", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output();
 
     // 4c. Test wrong-port timeout diagnostic (`exit 6` + `details.listeningPorts` + hint naming wrong_port!)
-    let wp_out = Command::new(runtree_bin())
+    let wp_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "-w", "main", "-p", "badport", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -617,14 +617,14 @@ defaultPreset: local
             .iter()
             .any(|v| v.as_u64() == Some(wrong_port as u64))
     );
-    let _ = Command::new(runtree_bin())
+    let _ = runtree_cmd(&tmp.path().join("test-home"))
         .args(["stop", "-w", "main", "-p", "badport", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output();
 
     // 5. Stop feat-a -> shared `db` must be kept-shared while main still uses it!
-    let stop_feat = Command::new(runtree_bin())
+    let stop_feat = runtree_cmd(&tmp.path().join("test-home"))
         .args(["stop", "-w", "feat-a", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -636,7 +636,7 @@ defaultPreset: local
     assert_eq!(db_stop_action["action"], "kept-shared");
 
     // 6. Stop main -> shared `db` now cleanly stops!
-    let stop_main = Command::new(runtree_bin())
+    let stop_main = runtree_cmd(&tmp.path().join("test-home"))
         .args(["stop", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -645,7 +645,7 @@ defaultPreset: local
     assert!(stop_main.status.success());
 
     // 7. Shut down isolated test daemon cleanly
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&tmp.path().join("test-home"))
         .args(["daemon", "stop", "--json"])
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -740,7 +740,7 @@ defaultPreset: local
     let sock = tmp.path().join("daemon.sock");
     let _daemon_guard = DaemonGuard::for_socket(&sock);
 
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -795,7 +795,7 @@ defaultPreset: local
     );
 
     // Verify `status --routes --json` exposes both path routes and catch-all route
-    let status_out = Command::new(runtree_bin())
+    let status_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["status", "--routes", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -826,7 +826,7 @@ defaultPreset: local
     );
 
     // Verify `runtree env frontend --json` surfaces live loopback ports & URLs
-    let env_out = Command::new(runtree_bin())
+    let env_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["env", "frontend", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -844,7 +844,7 @@ defaultPreset: local
     );
 
     // Clean stop + daemon shutdown
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["stop", "-w", "main", "-p", "local", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -852,7 +852,7 @@ defaultPreset: local
         .unwrap();
     assert!(stop_out.status.success());
 
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&tmp.path().join("test-home"))
         .args(["daemon", "stop", "--json"])
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -941,7 +941,7 @@ defaultPreset: local
     .unwrap();
 
     // 1. `runtree wt list` cleanly rejects non-git workspace with NOT_A_GIT_REPO
-    let wt_out = Command::new(runtree_bin())
+    let wt_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["wt", "list", "--json"])
         .current_dir(&workspace)
         .output()
@@ -950,7 +950,7 @@ defaultPreset: local
     assert!(String::from_utf8_lossy(&wt_out.stdout).contains("NOT_A_GIT_REPO"));
 
     // Explicit overrides also work outside Git.
-    let doc_out = Command::new(runtree_bin())
+    let doc_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["doctor", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -979,7 +979,7 @@ defaultPreset: local
 
     //    `ready.http: "{{ url }}/api/health"` resolves to `https://preview-<port>.example.com/api/health`
     //    and MUST pass locally via container-safe local proxy rewrite without external DNS!
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1035,7 +1035,7 @@ defaultPreset: local
     assert!(api_resp.contains("host=localhost:"), "api_resp={api_resp}");
 
     // No browser launch over SSH.
-    let open_out = Command::new(runtree_bin())
+    let open_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["open", "web", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1053,7 +1053,7 @@ defaultPreset: local
     assert_eq!(open_json["opened"]["url"], format!("https://{ext_host}"));
 
     // 6. Clean stop & daemon shutdown
-    let stop_out = Command::new(runtree_bin())
+    let stop_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["stop", "--json"])
         .current_dir(&workspace)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1067,7 +1067,7 @@ defaultPreset: local
         .unwrap();
     assert!(stop_out.status.success());
 
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&tmp.path().join("test-home"))
         .args(["daemon", "stop", "--json"])
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
@@ -1480,7 +1480,7 @@ defaultPreset: staging
     .unwrap();
 
     // 4. Before starting external tunnel, `doctor --services --json` must FAIL `tunnel-cli` prerequisite with custom hint!
-    let doc_fail = Command::new(runtree_bin())
+    let doc_fail = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1538,7 +1538,7 @@ defaultPreset: staging
     assert!(TcpStream::connect(("127.0.0.1", tunnel_port)).is_ok());
 
     // Now `doctor --services --json` MUST pass because `tunnel-cli` has `skipIfReused: tunnel` and external tunnel is detected!
-    let doc_ok = Command::new(runtree_bin())
+    let doc_ok = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1563,7 +1563,7 @@ defaultPreset: staging
     assert_eq!(tunnel_cli_ok["ok"], true);
 
     // 6. Start BOTH worktrees (`main` and `wt-b`) simultaneously!
-    let start_a = Command::new(runtree_bin())
+    let start_a = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1582,7 +1582,7 @@ defaultPreset: staging
     );
     let start_a_v: Value = serde_json::from_slice(&start_a.stdout).unwrap();
 
-    let start_b = Command::new(runtree_bin())
+    let start_b = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1652,7 +1652,7 @@ defaultPreset: staging
 
     // 7. Verify `runtree url webapp` (bare stdout in pipe!), `runtree url --json`, `open --list --json`,
     //    `status -w current --compact --json`, `status --active --compact --json`, and `prompt operate --json`!
-    let bare_url = Command::new(runtree_bin())
+    let bare_url = runtree_cmd(&state_dir)
         .args(["--state-dir", state_dir.to_str().unwrap(), "url", "webapp"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1664,7 +1664,7 @@ defaultPreset: staging
         webapp_a_url
     );
 
-    let open_list = Command::new(runtree_bin())
+    let open_list = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1687,7 +1687,7 @@ defaultPreset: staging
         "must never leak placeholder: {open_list_txt}"
     );
 
-    let status_compact = Command::new(runtree_bin())
+    let status_compact = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1722,7 +1722,7 @@ defaultPreset: staging
         "compact status must omit pane blobs"
     );
 
-    let status_active = Command::new(runtree_bin())
+    let status_active = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1741,7 +1741,7 @@ defaultPreset: staging
 
     // Verify `runtree verify --json` passes on both worktrees
     for dir_cur in [&repo, &wt_b] {
-        let ver = Command::new(runtree_bin())
+        let ver = runtree_cmd(&state_dir)
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
@@ -1779,7 +1779,7 @@ defaultPreset: staging
     }
 
     // Verify `prompt operate --json` works without any repository SKILL.md
-    let op_out = Command::new(runtree_bin())
+    let op_out = runtree_cmd(&state_dir)
         .args(["prompt", "operate", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1795,7 +1795,7 @@ defaultPreset: staging
     );
 
     // 8. Repeated `start` is idempotent, and `restart` cleanly propagates live ports across services/URLs/verify
-    let start_idem = Command::new(runtree_bin())
+    let start_idem = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1810,7 +1810,7 @@ defaultPreset: staging
     let idem_v: Value = serde_json::from_slice(&start_idem.stdout).unwrap();
     assert_eq!(get_svc(&idem_v, "webapp")["port"], webapp_a_port);
 
-    let restart_a = Command::new(runtree_bin())
+    let restart_a = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1831,7 +1831,7 @@ defaultPreset: staging
         .as_str()
         .unwrap()
         .to_string();
-    let url_after_restart = Command::new(runtree_bin())
+    let url_after_restart = runtree_cmd(&state_dir)
         .args(["--state-dir", state_dir.to_str().unwrap(), "url", "webapp"])
         .current_dir(&repo)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1844,7 +1844,7 @@ defaultPreset: staging
     );
 
     // 9. Stopping `wt-b` preserves `main` AND preserves external `tunnel`, and makes `open`/`url` on `wt-b` fail fast with `SERVICE_NOT_RUNNING` (exit 3)!
-    let stop_b = Command::new(runtree_bin())
+    let stop_b = runtree_cmd(&state_dir)
         .args(["--state-dir", state_dir.to_str().unwrap(), "stop", "--json"])
         .current_dir(&wt_b)
         .env("RUNTREE_HOME", &runtree_home)
@@ -1860,7 +1860,7 @@ defaultPreset: staging
     );
 
     // `main` still passes verify after `wt-b` stopped!
-    let ver_a_after = Command::new(runtree_bin())
+    let ver_a_after = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1874,7 +1874,7 @@ defaultPreset: staging
     assert!(ver_a_after.status.success());
 
     // Stopped `wt-b`: `open webapp` and `url webapp` fail fast with SERVICE_NOT_RUNNING (exit 3)
-    let open_stopped = Command::new(runtree_bin())
+    let open_stopped = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1890,7 +1890,7 @@ defaultPreset: staging
     let open_stopped_v: Value = serde_json::from_slice(&open_stopped.stdout).unwrap();
     assert_eq!(open_stopped_v["error"]["code"], "SERVICE_NOT_RUNNING");
 
-    let url_stopped = Command::new(runtree_bin())
+    let url_stopped = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1919,7 +1919,7 @@ defaultPreset: staging
     );
 
     // Clean stop of remaining deployment
-    let stop_all = Command::new(runtree_bin())
+    let stop_all = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2072,7 +2072,7 @@ defaultPreset: local
     run_git(&repo, &["commit", "-m", "initial"]);
 
     // 1. `doctor --json` surfaces non-failing `cookieScope` advisory
-    let doc = Command::new(runtree_bin())
+    let doc = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2091,7 +2091,7 @@ defaultPreset: local
     assert!(cookie_note.contains("rmdemo.localhost"));
 
     // 2. `start --json` evaluates `envCommand` ONCE and caches it strictly in daemon RAM
-    let start_out = Command::new(runtree_bin())
+    let start_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2111,7 +2111,7 @@ defaultPreset: local
     assert_eq!(fs::read_to_string(&fetch_count_file).unwrap().trim(), "1");
 
     // `runtree env web --reveal --json` hits daemon RAM cache (count stays 1!) and confirms envJsonPatch
-    let env_cached = Command::new(runtree_bin())
+    let env_cached = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2143,7 +2143,7 @@ defaultPreset: local
     );
 
     // Redacted `runtree env web --json` scrubs API_SECRET
-    let env_redacted = Command::new(runtree_bin())
+    let env_redacted = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2160,7 +2160,7 @@ defaultPreset: local
 
     // Mutate secret source and pass `--refresh-env` -> busts daemon RAM cache (count becomes 2!)
     fs::write(&secret_src_file, "secret-v2-rotated").unwrap();
-    let env_refreshed = Command::new(runtree_bin())
+    let env_refreshed = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2219,7 +2219,7 @@ defaultPreset: local
     // 4. Continuous `health:` monitoring: Healthy -> remove marker -> action: restart -> recovers Healthy!
     let mut pid1: Option<u64> = None;
     for _ in 0..30 {
-        let st = Command::new(runtree_bin())
+        let st = runtree_cmd(&state_dir)
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
@@ -2247,7 +2247,7 @@ defaultPreset: local
     let mut recovered = false;
     let mut last_web = Value::Null;
     for _ in 0..60 {
-        let st = Command::new(runtree_bin())
+        let st = runtree_cmd(&state_dir)
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
@@ -2274,7 +2274,7 @@ defaultPreset: local
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     if !recovered {
-        let logs = Command::new(runtree_bin())
+        let logs = runtree_cmd(&state_dir)
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
@@ -2294,7 +2294,7 @@ defaultPreset: local
     }
 
     // Clean shutdown
-    let stop_all = Command::new(runtree_bin())
+    let stop_all = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2552,7 +2552,7 @@ services:
         0,
     );
     assert_eq!(explain_no_tls["routingHttps"], false);
-    let explain_text = Command::new(runtree_bin())
+    let explain_text = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "--state-dir",
             state_plain.to_str().unwrap(),

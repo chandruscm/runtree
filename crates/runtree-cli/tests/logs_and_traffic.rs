@@ -45,7 +45,7 @@ defaultPreset: dev
                 );
             }
         }
-        let output = Command::new(runtree_bin())
+        let output = runtree_cmd(&state)
             .current_dir(root)
             .arg("--state-dir")
             .arg(&state)
@@ -70,8 +70,9 @@ defaultPreset: dev
 
 #[test]
 fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
+    let tmp = TempDir::new().unwrap();
     // 1. Compact schema introspection: `--props` and `--field`
-    let props_out = Command::new(runtree_bin())
+    let props_out = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "docs",
             "--schema",
@@ -98,7 +99,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert!(props_v["properties"].get("health").is_some());
     assert!(props_v["properties"].get("envCommand").is_some());
 
-    let fields = Command::new(runtree_bin())
+    let fields = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "docs",
             "--schema",
@@ -135,7 +136,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert_eq!(props["env"]["type"], "map<string>");
     assert_eq!(props["splits"]["type"], "SplitConfig[]");
     assert_eq!(props["ready"]["type"], "ReadyCheckConfig");
-    let route = Command::new(runtree_bin())
+    let route = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema", "route", "--fields-only"])
         .output()
         .unwrap();
@@ -148,7 +149,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
             .any(|line| line.starts_with("paths ") && line.contains("string[]"))
     );
 
-    let field_out = Command::new(runtree_bin())
+    let field_out = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "docs",
             "--schema",
@@ -175,7 +176,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     );
 
     // Union definition field lookup (`route` -> `ServiceRouteConfig` -> `ServiceRouteObject.paths`)
-    let route_field_out = Command::new(runtree_bin())
+    let route_field_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema", "route", "--field", "paths", "--compact"])
         .output()
         .unwrap();
@@ -184,7 +185,7 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     assert_eq!(route_field_v["field"], "paths");
 
     // Missing field returns FIELD_NOT_FOUND with available fields hint
-    let bad_field = Command::new(runtree_bin())
+    let bad_field = runtree_cmd(&tmp.path().join("test-home"))
         .args([
             "docs",
             "--schema",
@@ -206,7 +207,6 @@ fn e2e_v7_workspace_filter_schema_props_plain_logs_tail_and_op_locks() {
     );
 
     // 2. Workspace-filter dry-run detection + unrecognized routed service warning + live logs --tail & op locks
-    let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("v7repo");
     let state_dir = tmp.path().join("state");
     let _daemon_guard = DaemonGuard::for_state_dir(&state_dir);
@@ -303,7 +303,7 @@ defaultPreset: local
 
     // 2a. Dry-run on `filter-dry` detects `vite` through `pnpm --filter ./apps/client run dev`
     //     AND emits the flag-injection runtimeNote on `server` (python3 is not a known dev-server CLI).
-    let dry_out = Command::new(runtree_bin())
+    let dry_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -328,7 +328,7 @@ defaultPreset: local
     assert!(cf.get("injectedFlags").is_none());
 
     // 2b. Start `local`, verify `logs server --plain --tail 3` emits raw plain text (<=3 lines, NOT JSON!)
-    let start_ok = Command::new(runtree_bin())
+    let start_ok = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -347,7 +347,7 @@ defaultPreset: local
         String::from_utf8_lossy(&start_ok.stderr)
     );
 
-    let tail_out = Command::new(runtree_bin())
+    let tail_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -381,7 +381,7 @@ defaultPreset: local
     //     `start` exits 5 with `START_CANCELLED`, and `local` stays active untouched.
     //     (Op-lock `DEPLOYMENT_BUSY` / `holdingOp="start"` is verified in `runtree-daemon`'s
     //     `op_lock_manager_asymmetric_hybrid_and_disconnect_cleanup` unit test.)
-    let slow_start_child = Command::new(runtree_bin())
+    let slow_start_child = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -399,7 +399,7 @@ defaultPreset: local
     // Poll until `slow-start` is visible as a pending `starting` run before cancelling it.
     let mut saw_starting = false;
     for _ in 0..100 {
-        let status_out = Command::new(runtree_bin())
+        let status_out = runtree_cmd(&state_dir)
             .args([
                 "--state-dir",
                 state_dir.to_str().unwrap(),
@@ -428,7 +428,7 @@ defaultPreset: local
         "expected `slow-start` to appear in `status --active` with `starting: true`"
     );
 
-    let cancel_stop = Command::new(runtree_bin())
+    let cancel_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -475,7 +475,7 @@ defaultPreset: local
     assert_eq!(slow_v["error"]["details"]["cancelled"], true);
 
     // Only `local` should remain active after cancelling `slow-start`.
-    let after_cancel = Command::new(runtree_bin())
+    let after_cancel = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -498,7 +498,7 @@ defaultPreset: local
     assert_eq!(active_deps[0]["preset"], "local");
 
     // 2d. Clean up all deployments & daemon
-    let stop_all = Command::new(runtree_bin())
+    let stop_all = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -510,7 +510,7 @@ defaultPreset: local
         .output()
         .unwrap();
     assert!(stop_all.status.success());
-    let daemon_stop = Command::new(runtree_bin())
+    let daemon_stop = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -624,7 +624,7 @@ services:
     let svcs = summary["services"].as_array().unwrap();
     assert_eq!(svcs.len(), 2);
 
-    let summary_text = Command::new(runtree_bin())
+    let summary_text = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -699,7 +699,7 @@ services:
             .any(|m| m["name"] == "before-repro")
     );
 
-    let text_logs = Command::new(runtree_bin())
+    let text_logs = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -977,7 +977,7 @@ services:
     assert_eq!(bogus_marks["error"]["code"], "RUN_NOT_FOUND");
 
     // 5. `logs --plain` preserves duplicate lines and long >2 KiB lines untruncated!
-    let plain_out = Command::new(runtree_bin())
+    let plain_out = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -1042,7 +1042,7 @@ services:
         "failing exec --capture-logs must still attach capturedLogs: {details}"
     );
 
-    let exec_fail_text = Command::new(runtree_bin())
+    let exec_fail_text = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -1077,7 +1077,7 @@ services:
 
     // 7. `logs -f --json` emits leading `kind: "meta"` frame + explicit `service` on events!
     let mut follow_child = ChildGuard::new(
-        Command::new(runtree_bin())
+        runtree_cmd(&state)
             .current_dir(&repo)
             .env_remove("RUNTREE_DAEMON_SOCKET")
             .args([

@@ -1394,7 +1394,9 @@ presets:
 
     let junit_a = tmp.path().join("par-a.xml");
     let junit_b = tmp.path().join("par-b.xml");
-    let spawn_ci = |junit: &Path| {
+    let ready_a = tmp.path().join("ready1");
+    let ready_b = tmp.path().join("ready2");
+    let spawn_ci = |junit: &Path, mine: &Path, peer: &Path| {
         Command::new(runtree_bin())
             .current_dir(&repo_par)
             .env_remove("RUNTREE_DAEMON_SOCKET")
@@ -1411,7 +1413,9 @@ presets:
                 "--",
                 "python3",
                 "-c",
-                "import os, time, urllib.request; url=os.environ['RUNTREE_URL_API']; time.sleep(0.5); body=urllib.request.urlopen(url, timeout=5).read().decode(); assert body.startswith('PORT='), body; print(body)",
+                "import os, pathlib, sys, time, urllib.request; mine, peer = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); mine.write_text('ready'); deadline = time.monotonic() + 10.0; \nwhile not peer.exists():\n    assert time.monotonic() < deadline, f'timed out waiting for {peer}'\n    time.sleep(0.02)\nurl=os.environ['RUNTREE_URL_API']; body=urllib.request.urlopen(url, timeout=5).read().decode(); assert body.startswith('PORT='), body; print(body)",
+                mine.to_str().unwrap(),
+                peer.to_str().unwrap(),
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1419,10 +1423,10 @@ presets:
             .unwrap()
     };
 
-    let c1 = spawn_ci(&junit_a);
-    let c2 = spawn_ci(&junit_b);
-    let o1 = c1.wait_with_output().unwrap();
-    let o2 = c2.wait_with_output().unwrap();
+    let mut c1 = ChildGuard::new(spawn_ci(&junit_a, &ready_a, &ready_b));
+    let mut c2 = ChildGuard::new(spawn_ci(&junit_b, &ready_b, &ready_a));
+    let o1 = c1.take().unwrap().wait_with_output().unwrap();
+    let o2 = c2.take().unwrap().wait_with_output().unwrap();
 
     assert_eq!(
         o1.status.code(),

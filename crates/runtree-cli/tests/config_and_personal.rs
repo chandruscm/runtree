@@ -21,6 +21,8 @@ import os, pty, select, sys, time, fcntl, termios, struct, json, subprocess, re,
 from pathlib import Path
 binary, state, root, personal = sys.argv[1:]
 os.environ.pop('RUNTREE_DAEMON_SOCKET', None)
+os.environ.pop('RUNTREE_HOME', None)
+os.environ['HOME'] = state
 personal = Path(personal)
 repo = Path(root) / 'runtree.yaml'
 def run(*args):
@@ -282,6 +284,9 @@ assert b'Bring over required files' not in screen
 "#;
     let info = cli_json(&repo, &state, &["init", "--personal", "--dry-run"], 0);
     let output = Command::new("python3")
+        .env("HOME", &state)
+        .env_remove("RUNTREE_HOME")
+        .env_remove("RUNTREE_DAEMON_SOCKET")
         .args(["-c", script, runtree_bin()])
         .arg(&state)
         .arg(&repo)
@@ -584,6 +589,7 @@ fn init_actions_preserve_checkout_state_and_quoted_paths() {
             .current_dir(&repo)
             .env_remove("RUNTREE_DAEMON_SOCKET")
             .env("RUNTREE_HOME", tmp.path().join("other-state"))
+            .env("HOME", tmp.path().join("other-state"))
             .arg("-c")
             .arg(format!(r#""$0" {args}"#))
             .arg(runtree_bin())
@@ -676,10 +682,10 @@ fn init_actions_preserve_checkout_state_and_quoted_paths() {
     let file = personal_file(&repo, &inside);
     fs::write(file, "configMode: merge\nopen: {trustedSchemes: [custom]}").unwrap();
     let inspected = cli_json(&repo, &inside, &["inspect", "config"], 0);
+    let warnings_str = inspected["userConfigWarnings"].to_string();
     assert!(
-        inspected["userConfigWarnings"]
-            .to_string()
-            .contains("trustedSchemes")
+        warnings_str.contains("Ignored `open` settings") && warnings_str.contains("URI schemes"),
+        "expected in-tree open stripping warning: {warnings_str}"
     );
     assert!(
         !inspected["config"]["open"]["trustedSchemes"]
@@ -1160,7 +1166,7 @@ fn template_errors_identify_the_destination_without_echoing_input() {
 fn closing_schema_output_early_does_not_panic() {
     use std::process::Stdio;
     let tmp = TempDir::new().unwrap();
-    let mut child = Command::new(runtree_bin())
+    let mut child = runtree_cmd(&tmp.path().join("test-home"))
         .current_dir(tmp.path())
         .arg("--state-dir")
         .arg(tmp.path().join("state"))
@@ -1317,7 +1323,10 @@ defaultPreset: local
     let sock = tmp.path().join("daemon.sock");
 
     // 0. Grouped root --help (no `ui`, clean 4 sections)
-    let help_out = Command::new(runtree_bin()).arg("--help").output().unwrap();
+    let help_out = runtree_cmd(&tmp.path().join("test-home"))
+        .arg("--help")
+        .output()
+        .unwrap();
     assert!(help_out.status.success());
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
     assert!(
@@ -1334,7 +1343,10 @@ defaultPreset: local
     assert!(!help_txt.contains("\n  ui "));
 
     // 1. docs, docs --schema, and hidden backward-compatible `schema`
-    let docs_out = Command::new(runtree_bin()).arg("docs").output().unwrap();
+    let docs_out = runtree_cmd(&tmp.path().join("test-home"))
+        .arg("docs")
+        .output()
+        .unwrap();
     assert!(docs_out.status.success());
     let docs_txt = String::from_utf8_lossy(&docs_out.stdout);
     for obsolete in [
@@ -1348,7 +1360,7 @@ defaultPreset: local
     }
     assert!(runtree_core::docs::render_doc_section("recipes").is_none());
 
-    let schema_flag_out = Command::new(runtree_bin())
+    let schema_flag_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema"])
         .output()
         .unwrap();
@@ -1356,39 +1368,42 @@ defaultPreset: local
     let schema_json: Value = serde_json::from_slice(&schema_flag_out.stdout).unwrap();
     assert!(schema_json.to_string().contains("routing"));
 
-    let schema_alias_out = Command::new(runtree_bin()).arg("schema").output().unwrap();
+    let schema_alias_out = runtree_cmd(&tmp.path().join("test-home"))
+        .arg("schema")
+        .output()
+        .unwrap();
     assert!(schema_alias_out.status.success());
     assert_eq!(schema_flag_out.stdout, schema_alias_out.stdout);
 
     // 1b. Aliases (`ps`, `up`, `worktree`) and `daemon tls status`
-    let ps_out = Command::new(runtree_bin())
+    let ps_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["ps", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
         .output()
         .unwrap();
     assert!(ps_out.status.success());
-    let wt_alias_out = Command::new(runtree_bin())
+    let wt_alias_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["worktree", "list", "--json"])
         .current_dir(&repo)
         .output()
         .unwrap();
     assert!(wt_alias_out.status.success());
-    let tls_out = Command::new(runtree_bin())
+    let tls_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["daemon", "tls", "status", "--json"])
         .output()
         .unwrap();
     assert!(tls_out.status.success());
 
     // 2. completion
-    let comp_out = Command::new(runtree_bin())
+    let comp_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["completion", "zsh"])
         .output()
         .unwrap();
     assert!(comp_out.status.success());
 
     // 3. doctor --json
-    let doc_out = Command::new(runtree_bin())
+    let doc_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["doctor", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1406,7 +1421,7 @@ defaultPreset: local
 
     // 4. dry-run via `up` alias -> exit 0, secrets redacted cleanly (empty & _EXPIRES_IN preserved),
     // manifest scripts do not change the command, and missingEnvFiles are surfaced.
-    let dry_out = Command::new(runtree_bin())
+    let dry_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["up", "-p", "local", "--dry-run", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1430,7 +1445,7 @@ defaultPreset: local
 
     // 4b. doctor detects genuine port_in_use conflict and reports healthy: false
     let occupied = TcpListener::bind(("127.0.0.1", proxy_port)).unwrap();
-    let doc_conflict = Command::new(runtree_bin())
+    let doc_conflict = runtree_cmd(&tmp.path().join("test-home"))
         .args(["doctor", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1446,7 +1461,7 @@ defaultPreset: local
     drop(occupied);
 
     // 5. staging confirm guard -> exit 4
-    let stg_out = Command::new(runtree_bin())
+    let stg_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["start", "--preset", "staging", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1455,7 +1470,7 @@ defaultPreset: local
     assert_eq!(stg_out.status.code(), Some(4));
 
     // 6. run one-shot task
-    let task_out = Command::new(runtree_bin())
+    let task_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["run", "migrate", "--json"])
         .current_dir(&repo)
         .env("RUNTREE_DAEMON_SOCKET", &sock)
@@ -1478,7 +1493,7 @@ defaultPreset: local
     fs::write(fresh.join("apps/client/.env"), "SECRET=never-emit-this").unwrap();
     fs::write(fresh.join("pnpm-lock.yaml"), "").unwrap();
 
-    let init_dry = Command::new(runtree_bin())
+    let init_dry = runtree_cmd(&tmp.path().join("test-home"))
         .args(["init", "--agents", "--dry-run", "--yes", "--json"])
         .current_dir(&fresh)
         .output()
@@ -1497,7 +1512,7 @@ defaultPreset: local
     assert!(!fresh.join("runtree.yaml").exists());
 
     // 8a. Default `init --yes --json` creates ONLY `runtree.yaml` (strict single-file default: no .gitignore, no agent docs)
-    let init_default = Command::new(runtree_bin())
+    let init_default = runtree_cmd(&tmp.path().join("test-home"))
         .args(["init", "--yes", "--json"])
         .current_dir(&fresh)
         .output()
@@ -1527,7 +1542,7 @@ defaultPreset: local
     );
 
     // 8b. Explicit `--agents --force` creates SKILL.md and AGENTS.md
-    let init_real = Command::new(runtree_bin())
+    let init_real = runtree_cmd(&tmp.path().join("test-home"))
         .args(["init", "--yes", "--agents", "--force", "--json"])
         .current_dir(&fresh)
         .output()
@@ -1539,7 +1554,7 @@ defaultPreset: local
     assert!(!fresh.join(".gitignore").exists());
 
     // 9. init --agents-only --yes succeeds without overwriting runtree.yaml
-    let agents_only = Command::new(runtree_bin())
+    let agents_only = runtree_cmd(&tmp.path().join("test-home"))
         .args(["init", "--agents-only", "--yes", "--json"])
         .current_dir(&fresh)
         .output()
@@ -1549,13 +1564,14 @@ defaultPreset: local
 
 #[test]
 fn docs_schema_list_per_def_and_compact_lookup() {
-    let full = Command::new(runtree_bin())
+    let tmp = TempDir::new().unwrap();
+    let full = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema"])
         .output()
         .unwrap();
     assert!(full.status.success());
 
-    let list_out = Command::new(runtree_bin())
+    let list_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema", "list"])
         .output()
         .unwrap();
@@ -1565,7 +1581,7 @@ fn docs_schema_list_per_def_and_compact_lookup() {
     assert!(defs.iter().any(|d| d == "ServiceConfig"));
     assert!(defs.iter().any(|d| d == "ServiceRouteObject"));
 
-    let compact_out = Command::new(runtree_bin())
+    let compact_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema", "ServiceRouteObject", "--compact"])
         .output()
         .unwrap();
@@ -1585,7 +1601,7 @@ fn docs_schema_list_per_def_and_compact_lookup() {
     assert_eq!(compact_json["definition"], "ServiceRouteObject");
     assert!(compact_json["schema"]["properties"]["link"].is_object());
 
-    let missing_out = Command::new(runtree_bin())
+    let missing_out = runtree_cmd(&tmp.path().join("test-home"))
         .args(["docs", "--schema", "NoSuchDef", "--json"])
         .output()
         .unwrap();
@@ -1647,7 +1663,7 @@ open:
 "#,
     )
     .unwrap();
-    let doc_out = Command::new(runtree_bin())
+    let doc_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1671,7 +1687,7 @@ open:
         doc_json["checks"]["portabilityWarnings"],
         serde_json::json!([])
     );
-    let dry1 = Command::new(runtree_bin())
+    let dry1 = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1694,7 +1710,7 @@ open:
     );
 
     // 3. `runtree open db --json` honors `open.apps.TablePlus: none` -> exits 0 with `printOnly: true`!
-    let open_out = Command::new(runtree_bin())
+    let open_out = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1720,7 +1736,7 @@ open:
         "proxy:\n  enabled: false\n",
     )
     .unwrap();
-    let dry2 = Command::new(runtree_bin())
+    let dry2 = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1752,7 +1768,7 @@ fn dual_mode_init_onboard_prompt_and_main_fresh_clone_wt_setup_from_example() {
     run_git(&repo, &["config", "user.name", "Dev"]);
 
     // 1. Before `runtree.yaml` exists: `init --copy-prompt --json` returns `promptKind: "setup"`
-    let before = Command::new(runtree_bin())
+    let before = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1804,7 +1820,7 @@ defaultPreset: local
 
     // 3. After `runtree.yaml` exists: `init --copy-prompt --json` switches to `promptKind: "onboard"`,
     //    and `prompt onboard --json` also works directly!
-    let after = Command::new(runtree_bin())
+    let after = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1822,7 +1838,7 @@ defaultPreset: local
     assert!(onboard_txt.contains("Leave all runtree configuration files intact."));
     assert!(onboard_txt.contains(".env.example"));
 
-    let prompt_cmd = Command::new(runtree_bin())
+    let prompt_cmd = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1838,7 +1854,7 @@ defaultPreset: local
     assert_eq!(prompt_json["kind"], "onboard");
 
     // 4. `doctor --json` detects missing `.env` template AND emits `freshCloneHint`
-    let doc = Command::new(runtree_bin())
+    let doc = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1868,7 +1884,7 @@ defaultPreset: local
     );
 
     // Initialize from example before running selected tasks.
-    let setup = Command::new(runtree_bin())
+    let setup = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1905,7 +1921,7 @@ defaultPreset: local
 
     // Existing .env is preserved
     //    even with `--from-example --force`!
-    let setup_again = Command::new(runtree_bin())
+    let setup_again = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -1921,7 +1937,7 @@ defaultPreset: local
     assert_eq!(again_json["status"], "not-configured");
 
     fs::write(repo.join(".env"), "LOCAL_FLAG=user-edited\n").unwrap();
-    let setup_force = Command::new(runtree_bin())
+    let setup_force = runtree_cmd(&state_dir)
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
@@ -2027,7 +2043,7 @@ services:
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let out = Command::new(runtree_bin())
+        let out = runtree_cmd(&state)
             .current_dir(&repo)
             .env_remove("RUNTREE_DAEMON_SOCKET")
             .args(["--state-dir", state.to_str().unwrap()])
@@ -2090,7 +2106,7 @@ services:
     .unwrap();
 
     // 1. Failing `doctor --services --text` piped into a closed reader must keep non-zero exit (not 0).
-    let mut doc_child = Command::new(runtree_bin())
+    let mut doc_child = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2112,7 +2128,7 @@ services:
     );
 
     // 2. `completion zsh` with early-closed pipe must exit 0 (not 101 panic).
-    let mut comp_child = Command::new(runtree_bin())
+    let mut comp_child = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args(["completion", "zsh"])
@@ -2134,7 +2150,7 @@ services:
         &["--json", "status", "--text"][..],
         &["--text", "status", "--json"][..],
     ] {
-        let out = Command::new(runtree_bin())
+        let out = runtree_cmd(&state)
             .current_dir(&repo)
             .env_remove("RUNTREE_DAEMON_SOCKET")
             .args(["--state-dir", state.to_str().unwrap()])
@@ -2154,7 +2170,7 @@ services:
     assert_eq!(bad_fmt["error"]["code"], "INVALID_ARGS");
 
     // 5. `env --explain --text` renders `coalesce:` and `optional:` lines cleanly.
-    let exp_coalesce = Command::new(runtree_bin())
+    let exp_coalesce = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([
@@ -2175,7 +2191,7 @@ services:
     assert!(coalesce_txt.contains("coalesce:"), "{coalesce_txt}");
 
     // 6. `start --dry-run --text` maps `route.hostVar` override cleanly (no bindHost confusion).
-    let dry_txt = Command::new(runtree_bin())
+    let dry_txt = runtree_cmd(&state)
         .current_dir(&repo)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .args([

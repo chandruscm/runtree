@@ -35,7 +35,8 @@ impl Drop for DaemonGuard {
             (state_command(dir), Some(dir.join("daemon.json")))
         } else if let Some(ref sock) = self.socket_path {
             let mut cmd = Command::new(runtree_bin());
-            cmd.env("RUNTREE_DAEMON_SOCKET", sock);
+            cmd.env_remove("RUNTREE_HOME")
+                .env("RUNTREE_DAEMON_SOCKET", sock);
             if let Some(parent) = sock.parent() {
                 cmd.env("HOME", parent);
             }
@@ -88,13 +89,20 @@ pub fn runtree_bin() -> &'static str {
     env!("CARGO_BIN_EXE_runtree")
 }
 
-pub fn state_command(state: &Path) -> Command {
+/// Builds a `runtree` command with isolated `HOME`, clearing `RUNTREE_DAEMON_SOCKET`
+/// and `RUNTREE_HOME` without passing `--state-dir` (for stateless commands, custom
+/// `RUNTREE_DAEMON_SOCKET`/`RUNTREE_HOME` tests, and ephemeral `ci`/`start --ephemeral`).
+pub fn runtree_cmd(home: &Path) -> Command {
     let mut cmd = Command::new(runtree_bin());
     cmd.env_remove("RUNTREE_DAEMON_SOCKET")
         .env_remove("RUNTREE_HOME")
-        .env("HOME", state)
-        .arg("--state-dir")
-        .arg(state);
+        .env("HOME", home);
+    cmd
+}
+
+pub fn state_command(state: &Path) -> Command {
+    let mut cmd = runtree_cmd(state);
+    cmd.arg("--state-dir").arg(state);
     cmd
 }
 
