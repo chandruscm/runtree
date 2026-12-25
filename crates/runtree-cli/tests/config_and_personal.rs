@@ -777,18 +777,15 @@ fn explicit_config_excludes_personal_presets_and_legacy_settings() {
     fs::write(repo.join("runtree.local.yaml"), "broken: [").unwrap();
     let automatic = run(&["inspect", "config"], 0);
     assert_eq!(automatic["config"]["presets"]["mine"]["app"], "local");
-    let warnings = automatic["userConfigWarnings"].to_string();
-    for name in [
-        "config.yml",
-        "config.yaml",
-        "runtree.local.yaml",
-        "allowExternalReuse",
-    ] {
-        assert!(warnings.contains(name), "{warnings}");
-    }
-    assert_eq!(
-        run(&["inspect", "config", "--paths"], 0)["userConfigWarnings"],
-        automatic["userConfigWarnings"]
+    // Legacy migration warnings were removed; stray legacy paths are ignored silently.
+    assert!(
+        automatic.get("userConfigWarnings").is_none(),
+        "unexpected userConfigWarnings: {automatic}"
+    );
+    let paths_report = run(&["inspect", "config", "--paths"], 0);
+    assert!(
+        paths_report.get("userConfigWarnings").is_none(),
+        "unexpected userConfigWarnings in --paths: {paths_report}"
     );
     fs::write(&personal, format!("configMode: merge\n{yaml}")).unwrap();
     for file in ["runtree.yaml", personal.to_str().unwrap()] {
@@ -831,17 +828,19 @@ fn personal_config_copies_never_elevate_repo_grants_or_follow_symlinks() {
         assert!(!tmp.path().join("missing").exists());
         assert!(!repo.join("state").exists());
     }
-    let yaml = "version: 1\nproject: test\nopen: { trustedSchemes: [custom] }\nservices: {app: {environments: {local: {command: run}}}}\n";
+    // `open:` is forbidden in repository `runtree.yaml` so repo grants can never be elevated.
+    let bad_repo_yaml = "version: 1\nproject: test\nopen: { trustedSchemes: [custom] }\nservices: {app: {environments: {local: {command: run}}}}\n";
+    fs::write(repo.join("runtree.yaml"), bad_repo_yaml).unwrap();
+    let repo_err = run(&["init", "--personal", "--from-repo"], 2);
+    assert_eq!(repo_err["error"]["code"], "CONFIG_INVALID");
+    assert_eq!(repo_err["error"]["details"]["field"], "open");
+
+    let yaml =
+        "version: 1\nproject: test\nservices: {app: {environments: {local: {command: run}}}}\n";
     fs::write(repo.join("runtree.yaml"), yaml).unwrap();
     let result = run(&["init", "--personal", "--from-repo"], 0);
     let file = Path::new(result["path"].as_str().unwrap());
     assert!(!fs::read_to_string(file).unwrap().contains("trustedSchemes"));
-    assert!(
-        result["warning"]
-            .as_str()
-            .unwrap()
-            .contains("trustedSchemes")
-    );
     fs::remove_file(file).unwrap();
     std::os::unix::fs::symlink(repo.join("runtree.yaml"), file).unwrap();
     assert_eq!(
@@ -2200,4 +2199,334 @@ services:
         dry_json.get("preset").is_none(),
         "compact dry-run should omit null preset: {dry_json}"
     );
+}
+
+#[test]
+fn machine_layer_ownership_open_proxy_and_routing_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir(&repo).unwrap();
+
+    let base_repo = r#"version: 1
+project: ownership-demo
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 30"
+        route: true
+"#;
+
+    // 1. Machine-only keys (`policy`, `limits`, `runtime`, `worktree.baseDir`) are rejected in BOTH
+    //    repository `runtree.yaml` and personal `runtree.local.yaml`.
+    let machine_only_cases = [
+        ("policy", "policy:\n  confirmMode: tty-only\n"),
+        ("limits", "limits:\n  maxActiveRuns: 2\n"),
+        ("runtime", "runtime:\n  allowExternalReuse: false\n"),
+        (
+            "worktree.baseDir",
+            "worktree:\n  baseDir: /tmp/runtree-wt\n",
+        ),
+    ];
+    for (field, snippet) in machine_only_cases {
+        fs::write(repo.join("runtree.yaml"), format!("{base_repo}{snippet}")).unwrap();
+        let repo_err = cli_json(&repo, &state, &["inspect", "config"], 2);
+        assert_eq!(
+            repo_err["error"]["code"], "CONFIG_INVALID",
+            "{field}: {repo_err}"
+        );
+        assert_eq!(
+            repo_err["error"]["details"]["field"], field,
+            "repo rejection field mismatch: {repo_err}"
+        );
+
+        fs::write(repo.join("runtree.yaml"), base_repo).unwrap();
+        let personal = personal_file(&repo, &state);
+        fs::write(&personal, format!("configMode: merge\n{snippet}")).unwrap();
+        let personal_err = cli_json(&repo, &state, &["inspect", "config"], 2);
+        assert_eq!(
+            personal_err["error"]["code"], "CONFIG_INVALID",
+            "personal {field}: {personal_err}"
+        );
+        assert_eq!(
+            personal_err["error"]["details"]["field"], field,
+            "personal rejection field mismatch: {personal_err}"
+        );
+        fs::remove_file(&personal).unwrap();
+    }
+
+    // 2. `open` and `proxy` are rejected in `runtree.yaml`, work from `$HOME/.runtree/config.yaml`,
+    //    and are overridable per clone in `runtree.local.yaml`.
+    for (field, snippet) in [
+        ("open", "open:\n  schemes:\n    http: browser-a\n"),
+        ("proxy", "proxy:\n  url: http://127.0.0.1:8080\n"),
+    ] {
+        fs::write(repo.join("runtree.yaml"), format!("{base_repo}{snippet}")).unwrap();
+        let err = cli_json(&repo, &state, &["inspect", "config"], 2);
+        assert_eq!(err["error"]["code"], "CONFIG_INVALID", "{field}: {err}");
+        assert_eq!(err["error"]["details"]["field"], field);
+    }
+
+    fs::write(repo.join("runtree.yaml"), base_repo).unwrap();
+    let cert_path = tmp.path().join("machine-cert.pem");
+    let key_path = tmp.path().join("machine-key.pem");
+    fs::write(&cert_path, "CERT").unwrap();
+    fs::write(&key_path, "KEY").unwrap();
+    let machine_port = free_port();
+    write_machine_config(
+        &state,
+        &format!(
+            r#"open:
+  schemes:
+    http: machine-browser
+    custom: machine-custom
+  trustedSchemes: [machine-scheme]
+proxy:
+  url: http://127.0.0.1:8080
+  noProxy: "machine.internal"
+routing:
+  tld: dev.test
+  port: {machine_port}
+  bind: 127.0.0.1
+  cert: "{cert}"
+  key: "{key}"
+"#,
+            cert = cert_path.display(),
+            key = key_path.display(),
+        ),
+    );
+
+    let from_machine = cli_json(&repo, &state, &["inspect", "config"], 0);
+    assert_eq!(
+        from_machine["config"]["open"]["schemes"]["http"],
+        "machine-browser"
+    );
+    assert_eq!(
+        from_machine["config"]["open"]["trustedSchemes"],
+        serde_json::json!(["machine-scheme"])
+    );
+    assert_eq!(
+        from_machine["config"]["proxy"]["url"],
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(from_machine["config"]["routing"]["tld"], "dev.test");
+    assert_eq!(from_machine["config"]["routing"]["port"], machine_port);
+    assert_eq!(from_machine["config"]["routing"]["bind"], "127.0.0.1");
+    assert_eq!(
+        from_machine["config"]["routing"]["cert"],
+        cert_path.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        from_machine["config"]["routing"]["key"],
+        key_path.to_string_lossy().as_ref()
+    );
+
+    // Per-clone `runtree.local.yaml` overrides machine `open`, `proxy`, and `routing` defaults.
+    let personal_port = free_port();
+    let personal = personal_file(&repo, &state);
+    fs::write(
+        &personal,
+        format!(
+            r#"configMode: merge
+open:
+  schemes:
+    http: clone-browser
+  trustedSchemes: [clone-scheme]
+proxy:
+  url: http://127.0.0.1:9090
+  noProxy: "clone.internal"
+routing:
+  port: {personal_port}
+"#
+        ),
+    )
+    .unwrap();
+    let from_personal = cli_json(&repo, &state, &["inspect", "config"], 0);
+    assert_eq!(
+        from_personal["config"]["open"]["schemes"]["http"],
+        "clone-browser"
+    );
+    assert_eq!(
+        from_personal["config"]["open"]["schemes"]["custom"],
+        "machine-custom"
+    );
+    assert_eq!(
+        from_personal["config"]["open"]["trustedSchemes"],
+        serde_json::json!(["machine-scheme", "clone-scheme"])
+    );
+    assert_eq!(
+        from_personal["config"]["proxy"]["url"],
+        "http://127.0.0.1:9090"
+    );
+    assert_eq!(from_personal["config"]["routing"]["port"], personal_port);
+    assert_eq!(from_personal["config"]["routing"]["tld"], "dev.test");
+    fs::remove_file(&personal).unwrap();
+
+    // Explicit repo `routing` fields override machine defaults, while `routing.mode: direct` is untouched.
+    let repo_port = free_port();
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: ownership-demo
+routing:
+  tld: repo.test
+  port: {repo_port}
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 30"
+        route: true
+"#
+        ),
+    )
+    .unwrap();
+    let from_repo = cli_json(&repo, &state, &["inspect", "config"], 0);
+    assert_eq!(from_repo["config"]["routing"]["tld"], "repo.test");
+    assert_eq!(from_repo["config"]["routing"]["port"], repo_port);
+    assert_eq!(from_repo["config"]["routing"]["bind"], "127.0.0.1");
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"version: 1
+project: direct-demo
+routing:
+  mode: direct
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 30"
+        route: true
+"#,
+    )
+    .unwrap();
+    let direct = cli_json(&repo, &state, &["inspect", "config"], 0);
+    assert_eq!(direct["config"]["routing"]["mode"], "direct");
+    assert_ne!(direct["config"]["routing"]["tld"], "dev.test");
+    assert_ne!(direct["config"]["routing"]["port"], machine_port);
+    assert!(direct["config"]["routing"].get("cert").is_none());
+    assert!(direct["config"]["routing"].get("key").is_none());
+}
+
+#[test]
+fn machine_config_malformed_fails_closed_inspect_paths_and_schema() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"version: 1
+project: machine-inspect
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 30"
+"#,
+    )
+    .unwrap();
+
+    // 1. Malformed `$HOME/.runtree/config.yaml` fails closed with `CONFIG_PARSE_ERROR` across commands.
+    let cfg_path = write_machine_config(&state, "policy:\n  confirmMode: [unclosed\n");
+    let inspect_err = cli_json(&repo, &state, &["inspect", "config"], 2);
+    assert_eq!(inspect_err["error"]["code"], "CONFIG_PARSE_ERROR");
+    let start_err = cli_json(&repo, &state, &["start", "app=local", "--dry-run"], 2);
+    assert_eq!(start_err["error"]["code"], "CONFIG_PARSE_ERROR");
+    let paths_diag = cli_json(&repo, &state, &["inspect", "config", "--paths"], 0);
+    assert_eq!(paths_diag["diagnostic"]["code"], "CONFIG_PARSE_ERROR");
+
+    // 2. Valid machine config surfaces cleanly in `inspect config --paths` (`--json` and `--text`)
+    //    with zero legacy migration warnings.
+    let wt_base = tmp.path().join("all-worktrees");
+    write_machine_config(
+        &state,
+        &format!(
+            r#"policy:
+  confirmMode: tty-only
+limits:
+  maxActiveRuns: 3
+  idleTimeout: 15m
+runtime:
+  allowExternalReuse: false
+worktree:
+  baseDir: "{}"
+"#,
+            wt_base.display()
+        ),
+    );
+    let paths_json = cli_json(&repo, &state, &["inspect", "config", "--paths"], 0);
+    assert!(paths_json.get("diagnostic").is_none());
+    assert!(paths_json.get("userConfigWarnings").is_none());
+    let machine = &paths_json["machine"];
+    assert_eq!(machine["systemPath"], "/etc/runtree/config.yaml");
+    assert_eq!(machine["userPath"], cfg_path.to_string_lossy().as_ref());
+    assert_eq!(
+        machine["activePaths"],
+        serde_json::json!([cfg_path.to_string_lossy().as_ref()])
+    );
+    assert_eq!(machine["confirmMode"], "tty-only");
+    assert_eq!(
+        machine["confirmModeSource"],
+        cfg_path.to_string_lossy().as_ref()
+    );
+    assert_eq!(machine["maxActiveRuns"], 3);
+    assert_eq!(machine["idleTimeoutSecs"], 900);
+    assert_eq!(machine["allowExternalReuse"], false);
+    assert_eq!(
+        machine["worktreeBaseDir"],
+        wt_base.to_string_lossy().as_ref()
+    );
+
+    let paths_text_out = state_command(&state)
+        .current_dir(&repo)
+        .args(["inspect", "config", "--paths", "--text"])
+        .output()
+        .unwrap();
+    assert_eq!(paths_text_out.status.code(), Some(0));
+    let paths_text = String::from_utf8_lossy(&paths_text_out.stdout);
+    assert!(paths_text.contains("Machine (system):"), "{paths_text}");
+    assert!(paths_text.contains("Machine (user):"), "{paths_text}");
+    assert!(
+        paths_text.contains("policy.confirmMode=tty-only"),
+        "{paths_text}"
+    );
+    assert!(
+        paths_text.contains("limits.maxActiveRuns=3"),
+        "{paths_text}"
+    );
+    assert!(
+        paths_text.contains("limits.idleTimeout=15m"),
+        "{paths_text}"
+    );
+    assert!(
+        paths_text.contains("runtime.allowExternalReuse=false"),
+        "{paths_text}"
+    );
+    assert!(
+        paths_text.contains(&format!("worktree.baseDir={}", wt_base.display())),
+        "{paths_text}"
+    );
+    assert!(!paths_text.contains("Warning:"), "{paths_text}");
+
+    // 3. `runtree docs --schema machine` outputs valid JSON schema with all machine config keys.
+    let schema_out = state_command(&state)
+        .current_dir(&repo)
+        .args(["docs", "--schema", "machine"])
+        .output()
+        .unwrap();
+    assert_eq!(schema_out.status.code(), Some(0));
+    let schema: Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+    let props = schema["properties"].as_object().unwrap();
+    for key in [
+        "policy", "limits", "runtime", "open", "proxy", "routing", "worktree",
+    ] {
+        assert!(
+            props.contains_key(key),
+            "machine schema missing `{key}` property: {schema}"
+        );
+    }
 }

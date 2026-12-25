@@ -45,6 +45,8 @@ fn runtree_bin() -> &'static str {
 fn state_command(state: &Path) -> Command {
     let mut cmd = Command::new(runtree_bin());
     cmd.env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", state)
         .arg("--state-dir")
         .arg(state);
     cmd
@@ -874,5 +876,141 @@ services:
         &state,
         &repo,
         &["stop", "--id", &restart_id, "--compact", "--json"],
+    );
+}
+
+#[test]
+fn wildcard_preview_domain_keeps_ready_health_and_verify_probes_loopback_pinned() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    init_git_repo(&repo);
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"WILDCARD_LOOPBACK_OK"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let proxy_port = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"
+version: 1
+project: wild-loopback
+routing:
+  mode: proxy
+  https: true
+  port: {proxy_port}
+services:
+  web:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route: true
+        ready:
+          http: "{{{{ origin }}}}/health"
+          bodyContains: "WILDCARD_LOOPBACK_OK"
+          timeout: 10s
+        health:
+          http: "{{{{ origin }}}}/health"
+          interval: 1s
+          timeout: 2s
+        verify:
+          check:
+            http: "{{{{ origin }}}}/info"
+            bodyContains: "WILDCARD_LOOPBACK_OK"
+"#
+        ),
+    )
+    .unwrap();
+
+    // Non-routable fake TLD `preview.example.test` with `RUNTREE_TLS=off`:
+    // `ready`, `health`, and `verify` probes must ALL stay pinned to `127.0.0.1` and pass!
+    let out = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_PUBLIC_DOMAIN", "preview.example.test")
+        .env("RUNTREE_TLS", "off")
+        .args(["start", "web=local", "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "wildcard preview domain start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run_id = started["id"].as_str().unwrap().to_string();
+    let web_url = started["services"]["web"]["url"].as_str().unwrap();
+    assert!(
+        web_url.starts_with("https://") && web_url.ends_with(".preview.example.test"),
+        "expected flattened wildcard preview publicUrl: {web_url}"
+    );
+    assert_eq!(started["verify"]["status"], "passed");
+
+    let mut reached_healthy = false;
+    for _ in 0..40 {
+        let (_, st) = run_json(
+            &state,
+            &repo,
+            &["status", "--id", &run_id, "--compact", "--json"],
+        );
+        if st["deployments"][0]["services"]["web"]["health"].as_str() == Some("healthy") {
+            reached_healthy = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        reached_healthy,
+        "continuous health probe must stay loopback-pinned under RUNTREE_PUBLIC_DOMAIN"
+    );
+
+    let v_out = state_command(&state)
+        .current_dir(&repo)
+        .env("RUNTREE_PUBLIC_DOMAIN", "preview.example.test")
+        .env("RUNTREE_TLS", "off")
+        .args(["verify", "--id", &run_id, "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        v_out.status.code(),
+        Some(0),
+        "standalone verify failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&v_out.stdout),
+        String::from_utf8_lossy(&v_out.stderr)
+    );
+
+    let _ = run_json(
+        &state,
+        &repo,
+        &["stop", "--id", &run_id, "--compact", "--json"],
     );
 }

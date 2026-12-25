@@ -581,13 +581,28 @@ defaultPreset: local
         "--dry-run",
         "--no-external-reuse",
     ]);
+    let personal_path = personal_file(repo.path(), &state);
     fs::write(
-        personal_file(repo.path(), &state),
+        &personal_path,
         "configMode: merge\nruntime: {allowExternalReuse: false}",
     )
     .unwrap();
-    let personal = run(&["start", "upstream=local", "--dry-run"]);
-    assert_eq!(personal["services"]["upstream"]["ownership"], "managed");
+    let rejected = cli_json(
+        repo.path(),
+        &state,
+        &["start", "upstream=local", "--dry-run"],
+        2,
+    );
+    assert_eq!(rejected["error"]["code"], "CONFIG_INVALID");
+    assert_eq!(rejected["error"]["details"]["field"], "runtime");
+    fs::remove_file(&personal_path).unwrap();
+
+    write_machine_config(&state, "runtime:\n  allowExternalReuse: false\n");
+    let machine_disabled = run(&["start", "upstream=local", "--dry-run"]);
+    assert_eq!(
+        machine_disabled["services"]["upstream"]["ownership"],
+        "managed"
+    );
     assert_eq!(explicit["services"]["upstream"]["ownership"], "managed");
 }
 
@@ -693,10 +708,8 @@ defaultPreset: local
         ],
     );
     run_git(&repo, &["worktree", "add", "-b", "linked", "../linked"]);
-    let start = Command::new(runtree_bin())
+    let start = state_command(&state)
         .current_dir(&repo)
-        .arg("--state-dir")
-        .arg(&state)
         .args(["start", "--json"])
         .env("RUNTREE_DAEMON_WATCHDOG_MS", "100")
         .env("RUNTREE_DAEMON_RECONCILE_MS", "100")
@@ -2826,4 +2839,346 @@ services:
     assert_eq!(started["tasks"]["build_a"]["status"], "skipped");
     let run_id = started["id"].as_str().unwrap().to_string();
     cli_json(&linked, &state, &["stop", "--id", &run_id, "--compact"], 0);
+}
+
+#[test]
+fn machine_policy_confirm_mode_and_external_reuse_cannot_be_bypassed() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let home_state = tmp.path().join("home-state");
+    let alt_state = tmp.path().join("alt-state");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    install_loopback_server(&repo_a);
+
+    // Live external HTTP server fixture to test `runtime.allowExternalReuse: false` across repos.
+    let mut ext_child = Command::new("python3")
+        .args(["loopback.py", "0"])
+        .current_dir(&repo_a)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ext_stdout = ext_child.stdout.take().unwrap();
+    let _ext_guard = ChildGuard::new(ext_child);
+    let ext_port: u16 = BufReader::new(ext_stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let yaml_for = |project: &str| {
+        format!(
+            r#"version: 1
+project: {project}
+routing: {{ enabled: false }}
+tasks:
+  deploy:
+    confirm: true
+    command: "echo deployed"
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 30"
+        reuseExternal: {{ port: {ext_port}, matchCwd: false }}
+        route: {{ mode: direct }}
+      prod:
+        confirm: true
+        command: "sleep 30"
+"#
+        )
+    };
+    let cfg_a = repo_a.join("runtree.yaml");
+    let cfg_b = repo_b.join("runtree.yaml");
+    fs::write(&cfg_a, yaml_for("alpha")).unwrap();
+    fs::write(&cfg_b, yaml_for("beta")).unwrap();
+
+    // 1. `policy.confirmMode: tty-only` rejects `--yes` in non-TTY even with explicit `--config` and `--state-dir`.
+    let machine_cfg = write_machine_config(
+        &home_state,
+        "policy:\n  confirmMode: tty-only\nruntime:\n  allowExternalReuse: false\n",
+    );
+    let machine_cfg_str = machine_cfg.to_string_lossy().to_string();
+
+    let run_with_alt_state = |cwd: &Path, args: &[&str], expected_exit: i32| -> Value {
+        let out = Command::new(runtree_bin())
+            .current_dir(cwd)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .env_remove("RUNTREE_HOME")
+            .env("HOME", &home_state)
+            .arg("--state-dir")
+            .arg(&alt_state)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected_exit), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let tty_start = run_with_alt_state(
+        &repo_a,
+        &[
+            "start",
+            "app=prod",
+            "--yes",
+            "--config",
+            cfg_a.to_str().unwrap(),
+        ],
+        4,
+    );
+    assert_eq!(tty_start["error"]["code"], "CONFIRMATION_REQUIRED");
+    assert_eq!(tty_start["error"]["details"]["confirmMode"], "tty-only");
+    assert_eq!(
+        tty_start["error"]["details"]["policySource"],
+        machine_cfg_str
+    );
+
+    let tty_run = run_with_alt_state(
+        &repo_a,
+        &[
+            "run",
+            "deploy",
+            "--select",
+            "app=local",
+            "--yes",
+            "--config",
+            cfg_a.to_str().unwrap(),
+        ],
+        4,
+    );
+    assert_eq!(tty_run["error"]["code"], "CONFIRMATION_REQUIRED");
+    assert_eq!(tty_run["error"]["details"]["confirmMode"], "tty-only");
+    assert_eq!(tty_run["error"]["details"]["policySource"], machine_cfg_str);
+
+    // 2. `policy.confirmMode: deny-all` blocks protected start and run even with `--yes` with `CONFIRMATION_DENIED`.
+    write_machine_config(
+        &home_state,
+        "policy:\n  confirmMode: deny-all\nruntime:\n  allowExternalReuse: false\n",
+    );
+    for args in [
+        vec![
+            "start",
+            "app=prod",
+            "--yes",
+            "--config",
+            cfg_a.to_str().unwrap(),
+        ],
+        vec![
+            "run",
+            "deploy",
+            "--select",
+            "app=local",
+            "--yes",
+            "--config",
+            cfg_a.to_str().unwrap(),
+        ],
+    ] {
+        let denied = run_with_alt_state(&repo_a, &args, 4);
+        assert_eq!(denied["error"]["code"], "CONFIRMATION_DENIED", "{denied}");
+        assert_eq!(denied["error"]["details"]["confirmMode"], "deny-all");
+        assert_eq!(denied["error"]["details"]["policySource"], machine_cfg_str);
+    }
+
+    // 3. `runtime.allowExternalReuse: false` disables external reuse across BOTH repos and cannot be
+    //    bypassed via explicit `--config` or alternate `--state-dir`.
+    for (repo, cfg) in [(&repo_a, &cfg_a), (&repo_b, &cfg_b)] {
+        let dry = run_with_alt_state(
+            repo,
+            &[
+                "start",
+                "app=local",
+                "--dry-run",
+                "--config",
+                cfg.to_str().unwrap(),
+            ],
+            0,
+        );
+        assert_eq!(
+            dry["services"]["app"]["ownership"],
+            "managed",
+            "allowExternalReuse: false must block external reuse in {}: {dry}",
+            repo.display()
+        );
+    }
+}
+
+#[test]
+fn machine_limits_max_active_runs_and_idle_timeout_preserve_external_processes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_limit = tmp.path().join("state-limit");
+    let state_idle = tmp.path().join("state-idle");
+    let _guard_limit = DaemonGuard::for_state_dir(&state_limit);
+    let _guard_idle = DaemonGuard::for_state_dir(&state_idle);
+    fs::create_dir(&repo).unwrap();
+    install_loopback_server(&repo);
+
+    // Live external HTTP server fixture that must survive idle-timeout auto-stop.
+    let mut ext_child = Command::new("python3")
+        .args(["loopback.py", "0"])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ext_stdout = ext_child.stdout.take().unwrap();
+    let _ext_guard = ChildGuard::new(ext_child);
+    let ext_port: u16 = BufReader::new(ext_stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: limits-demo
+routing: {{ enabled: false }}
+tasks:
+  record_stop:
+    command: "echo idle-stopped > .idle_stopped_marker"
+services:
+  alpha:
+    environments:
+      local:
+        command: "sleep 60"
+  beta:
+    environments:
+      local:
+        command: "sleep 60"
+  upstream:
+    environments:
+      local:
+        command: "exit 1"
+        reuseExternal: {{ port: {ext_port}, matchCwd: false }}
+        route: {{ mode: direct }}
+        ready: {{ http: "{{{{ internalUrl }}}}", timeout: 3s }}
+  worker:
+    environments:
+      local:
+        dependsOn: [upstream]
+        command: "echo $$ > .worker.pid && sleep 60"
+        ready: {{ command: "test -s .worker.pid", timeout: 5s }}
+        afterStop: [record_stop]
+"#
+        ),
+    )
+    .unwrap();
+
+    // Part 1: `limits.maxActiveRuns: 1` rejects a 2nd concurrent run with `ACTIVE_RUN_LIMIT_REACHED` (exit 5).
+    write_machine_config(&state_limit, "limits:\n  maxActiveRuns: 1\n");
+    let run1 = cli_json(
+        &repo,
+        &state_limit,
+        &["start", "alpha=local", "--compact"],
+        0,
+    );
+    let run1_id = run1["id"].as_str().unwrap().to_string();
+
+    let limit_err = cli_json(
+        &repo,
+        &state_limit,
+        &["start", "beta=local", "--compact"],
+        5,
+    );
+    assert_eq!(limit_err["error"]["code"], "ACTIVE_RUN_LIMIT_REACHED");
+    assert_eq!(limit_err["error"]["exitCode"], 5);
+    assert_eq!(limit_err["error"]["details"]["maxActiveRuns"], 1);
+    assert_eq!(limit_err["error"]["details"]["activeCount"], 1);
+    let active_runs = limit_err["error"]["details"]["activeRuns"]
+        .as_array()
+        .unwrap();
+    assert_eq!(active_runs.len(), 1);
+    assert_eq!(active_runs[0]["id"], run1_id);
+    assert!(
+        limit_err["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("runtree stop --id {run1_id}")),
+        "expected concrete stop hint: {limit_err}"
+    );
+
+    // Stopping run 1 frees the slot so run 2 succeeds.
+    cli_json(
+        &repo,
+        &state_limit,
+        &["stop", "--id", &run1_id, "--compact"],
+        0,
+    );
+    let run2 = cli_json(
+        &repo,
+        &state_limit,
+        &["start", "beta=local", "--compact"],
+        0,
+    );
+    let run2_id = run2["id"].as_str().unwrap().to_string();
+    cli_json(
+        &repo,
+        &state_limit,
+        &["stop", "--id", &run2_id, "--compact"],
+        0,
+    );
+
+    // Part 2: `limits.idleTimeout: 2s` auto-stops an idle run cleanly without touching external processes.
+    write_machine_config(&state_idle, "limits:\n  idleTimeout: 2s\n");
+    let idle_run = cli_json(
+        &repo,
+        &state_idle,
+        &["start", "upstream=local", "worker=local", "--compact"],
+        0,
+    );
+    assert_eq!(idle_run["services"]["upstream"]["action"], "reused");
+    let worker_pid: i32 = fs::read_to_string(repo.join(".worker.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(worker_pid > 1);
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut stopped = false;
+    while Instant::now() < deadline {
+        if repo.join(".idle_stopped_marker").is_file() {
+            let st = cli_json(&repo, &state_idle, &["status", "--active", "--compact"], 0);
+            if st["deployments"].as_array().is_some_and(Vec::is_empty) {
+                stopped = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        stopped,
+        "expected limits.idleTimeout: 2s to auto-stop the idle run and fire afterStop hook"
+    );
+    // Managed worker process is terminated.
+    let worker_alive = Command::new("kill")
+        .args(["-0", &worker_pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(
+        !worker_alive,
+        "managed worker pid {worker_pid} should be terminated by idle timeout"
+    );
+    // External process MUST still be alive and accepting connections!
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", ext_port)).is_ok(),
+        "external process on port {ext_port} must survive idle-timeout stop"
+    );
 }

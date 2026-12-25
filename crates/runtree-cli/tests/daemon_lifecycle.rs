@@ -65,6 +65,7 @@ fn state_command(state: &Path) -> Command {
     let mut cmd = Command::new(runtree_bin());
     cmd.env_remove("RUNTREE_DAEMON_SOCKET")
         .env_remove("RUNTREE_HOME")
+        .env("HOME", state)
         .arg("--state-dir")
         .arg(state);
     cmd
@@ -1150,4 +1151,310 @@ fn cross_repo_active_runs_via_daemon_runs_and_status_all_repos() {
 
     cli_json(&repo_a, &state, &["stop", "--id", &id_a, "--compact"], 0);
     cli_json(&repo_b, &state, &["stop", "--id", &id_b, "--compact"], 0);
+}
+
+#[test]
+fn ephemeral_ci_sigint_bounded_teardown_kills_stubborn_process_group_and_parallel_ci_runs_isolate()
+{
+    let tmp = TempDir::new().unwrap();
+    let repo_sig = tmp.path().join("repo-sigint");
+    let repo_par = tmp.path().join("repo-parallel");
+    let home = tmp.path().join("home");
+    let xdg_sig = tempfile::Builder::new()
+        .prefix("rtsg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let xdg_par = tempfile::Builder::new()
+        .prefix("rtpr")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::create_dir_all(&repo_sig).unwrap();
+    fs::create_dir_all(&repo_par).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo_sig);
+    init_git_repo(&repo_par);
+
+    let assert_no_ephemeral_dirs = |xdg: &Path| {
+        let remaining: Vec<_> = fs::read_dir(xdg)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("rt-eph-"))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "expected zero lingering rt-eph-* dirs in {}, found: {remaining:?}",
+            xdg.display()
+        );
+    };
+    let pid_alive = |pid: i32| -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+
+    // Part 1: SIGINT mid-run on `runtree ci` completes bounded teardown within `--shutdown-timeout`,
+    //         kills a stubborn service AND grandchild both trapping SIGTERM, and leaves zero orphans.
+    fs::write(
+        repo_sig.join("stubborn.py"),
+        r#"import os, signal, subprocess, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if len(sys.argv) > 1 and sys.argv[1] == "child":
+    with open(".child.pid", "w") as f:
+        f.write(str(os.getpid()))
+    while True:
+        time.sleep(1)
+
+with open(".parent.pid", "w") as f:
+    f.write(str(os.getpid()))
+subprocess.Popen([sys.executable, "stubborn.py", "child"])
+while True:
+    time.sleep(1)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo_sig.join("runtree.yaml"),
+        r#"version: 1
+project: ci-sigint
+routing: { enabled: false }
+services:
+  stubborn:
+    environments:
+      local:
+        command: "python3 stubborn.py"
+        ready:
+          command: "test -s .parent.pid && test -s .child.pid"
+          timeout: 10s
+presets:
+  local:
+    stubborn: local
+"#,
+    )
+    .unwrap();
+    commit_all(&repo_sig, "init sigint fixture");
+
+    let ci_child = Command::new(runtree_bin())
+        .current_dir(&repo_sig)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg_sig.path())
+        .args([
+            "ci",
+            "-p",
+            "local",
+            "--shutdown-timeout",
+            "2s",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ > .exec.pid && echo STARTED > .exec.ready && sleep 60",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ci_guard = ChildGuard::new(ci_child);
+    let ci_pid = ci_guard.0.as_ref().unwrap().id();
+
+    // Wait until service, stubborn grandchild, and exec command are all live.
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_deadline {
+        if repo_sig.join(".exec.ready").is_file()
+            && repo_sig.join(".parent.pid").is_file()
+            && repo_sig.join(".child.pid").is_file()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        repo_sig.join(".exec.ready").is_file(),
+        "ci exec command never started"
+    );
+    let parent_pid: i32 = fs::read_to_string(repo_sig.join(".parent.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child_pid: i32 = fs::read_to_string(repo_sig.join(".child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let exec_pid: i32 = fs::read_to_string(repo_sig.join(".exec.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_alive(parent_pid));
+    assert!(pid_alive(child_pid));
+
+    // Send SIGINT to `runtree ci` and measure bounded teardown time.
+    let sigint_sent = Instant::now();
+    let kill_status = Command::new("kill")
+        .args(["-INT", &ci_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let output = ci_guard.take().unwrap().wait_with_output().unwrap();
+    let teardown_elapsed = sigint_sent.elapsed();
+    assert!(
+        teardown_elapsed < Duration::from_secs(8),
+        "bounded teardown took too long ({teardown_elapsed:?}) for --shutdown-timeout 2s"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "expected SIGINT exit code 130: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Give kernel a brief moment to reap SIGKILLed processes, then confirm zero survivors.
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap_deadline
+        && (pid_alive(parent_pid) || pid_alive(child_pid) || pid_alive(exec_pid))
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !pid_alive(parent_pid),
+        "stubborn parent pid {parent_pid} survived SIGINT teardown"
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "stubborn grandchild pid {child_pid} survived SIGINT teardown"
+    );
+    assert!(
+        !pid_alive(exec_pid),
+        "exec pid {exec_pid} survived SIGINT teardown"
+    );
+    assert_no_ephemeral_dirs(xdg_sig.path());
+
+    // Part 2: Two parallel `runtree ci` invocations on the exact same checkout succeed concurrently
+    //         with zero port, socket, or state collisions!
+    fs::write(
+        repo_par.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+PORT = os.environ["PORT"]
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = f"PORT={PORT}".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(PORT)), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo_par.join("runtree.yaml"),
+        r#"version: 1
+project: ci-parallel
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+presets:
+  local:
+    api: local
+"#,
+    )
+    .unwrap();
+    commit_all(&repo_par, "init parallel ci fixture");
+
+    let junit_a = tmp.path().join("par-a.xml");
+    let junit_b = tmp.path().join("par-b.xml");
+    let spawn_ci = |junit: &Path| {
+        Command::new(runtree_bin())
+            .current_dir(&repo_par)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .env_remove("RUNTREE_HOME")
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", xdg_par.path())
+            .args([
+                "ci",
+                "-p",
+                "local",
+                "--junit",
+                junit.to_str().unwrap(),
+                "--json",
+                "--",
+                "python3",
+                "-c",
+                "import os, time, urllib.request; url=os.environ['RUNTREE_URL_API']; time.sleep(0.5); body=urllib.request.urlopen(url, timeout=5).read().decode(); assert body.startswith('PORT='), body; print(body)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let c1 = spawn_ci(&junit_a);
+    let c2 = spawn_ci(&junit_b);
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "parallel ci #1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&o1.stdout),
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "parallel ci #2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&o2.stdout),
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    let r1: Value = serde_json::from_slice(&o1.stdout).unwrap();
+    let r2: Value = serde_json::from_slice(&o2.stdout).unwrap();
+    assert_eq!(r1["ok"], true);
+    assert_eq!(r2["ok"], true);
+    assert_ne!(
+        r1["services"][0]["port"], r2["services"][0]["port"],
+        "parallel CI runs must allocate distinct non-colliding ports: {r1} vs {r2}"
+    );
+    assert!(
+        fs::read_to_string(&junit_a)
+            .unwrap()
+            .contains("failures=\"0\"")
+    );
+    assert!(
+        fs::read_to_string(&junit_b)
+            .unwrap()
+            .contains("failures=\"0\"")
+    );
+    assert_no_ephemeral_dirs(xdg_par.path());
 }

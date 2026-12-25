@@ -325,6 +325,7 @@ import http.server, os, socketserver, sys
 port = int(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PORT", "8000"))
 slug = os.environ.get("RUNTREE_WORKTREE_SLUG", "unknown")
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def do_GET(self):
         body = f"slug={slug}".encode()
         self.send_response(200)
@@ -673,6 +674,7 @@ role = sys.argv[1]
 api_internal = os.environ.get("API_INTERNAL", "")
 api_port = os.environ.get("API_PORT", "")
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def do_GET(self):
         body = f"role={role}|path={self.path}|api_internal={api_internal}|api_port={api_port}|self_port={port}".encode()
         self.send_response(200)
@@ -876,6 +878,7 @@ port = int(os.environ.get("PORT", "8000"))
 role = sys.argv[1]
 pub_url = os.environ.get("PUBLIC_APP_URL", "")
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def do_GET(self):
         host = self.headers.get("Host", "")
         xfh = self.headers.get("X-Forwarded-Host", "")
@@ -1243,6 +1246,7 @@ cert_file = os.environ['CERT_FILE']
 key_file = os.environ['KEY_FILE']
 
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def do_GET(self):
         if self.path == '/health':
             body = b"functions server is healthy"
@@ -1287,6 +1291,7 @@ key_file = os.environ['KEY_FILE']
 slug = os.environ.get('RUNTREE_WORKTREE_SLUG', 'unknown')
 
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def do_GET(self):
         if self.path == '/app':
             body = f"<html><script src='/src/main.app.js'></script><body>wt={slug} port={port}</body></html>".encode()
@@ -2882,4 +2887,365 @@ services:
     assert!(cleared["defaultRouteRunId"].is_null());
 
     cli_json(&repo, &state, &["stop", "--id", &id_a, "--compact"], 0);
+}
+
+fn raw_http_get_with_headers(
+    port: u16,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn wildcard_preview_domain_flattened_routes_allowlisted_xfh_and_cookie_sharing() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_wild = tmp.path().join("state-wild");
+    let state_local = tmp.path().join("state-local");
+    let state_multidot = tmp.path().join("state-multidot");
+    let _guard_wild = DaemonGuard::for_state_dir(&state_wild);
+    let _guard_local = DaemonGuard::for_state_dir(&state_local);
+    let _guard_multidot = DaemonGuard::for_state_dir(&state_multidot);
+    fs::create_dir(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(
+        repo.join("preview_srv.py"),
+        r#"import http.server, os, socketserver
+
+TAG = os.environ.get("SVC_TAG", "unknown")
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        xfp = self.headers.get("X-Forwarded-Proto", "")
+        xfh = self.headers.get("X-Forwarded-Host", "")
+        host = self.headers.get("Host", "")
+        body = f"svc={TAG} xfp={xfp} xfh={xfh} host={host}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Set-Cookie", "sid=abc123; Path=/; HttpOnly")
+        self.send_header("Set-Cookie", "__Host-csrf=xyz789; Path=/; Secure")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with Server(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    let wild_port = free_port();
+    let write_cfg = |port: u16| {
+        fs::write(
+            repo.join("runtree.yaml"),
+            format!(
+                r#"version: 1
+project: preview-demo
+routing:
+  mode: proxy
+  https: true
+  port: {port}
+  shareCookies: true
+services:
+  web:
+    environments:
+      local:
+        command: "python3 preview_srv.py"
+        env:
+          SVC_TAG: "WEB"
+          LOCAL_URL_CHECK: "{{{{ localUrl }}}}"
+          PUBLIC_URL_CHECK: "{{{{ publicUrl }}}}"
+        route: true
+        ready: {{ tcp: "127.0.0.1:{{{{ port }}}}" }}
+  api:
+    environments:
+      local:
+        command: "python3 preview_srv.py"
+        env:
+          SVC_TAG: "API"
+          LOCAL_URL_CHECK: "{{{{ localUrl }}}}"
+          PUBLIC_URL_CHECK: "{{{{ publicUrl }}}}"
+        route: {{ subdomain: api }}
+        ready: {{ tcp: "127.0.0.1:{{{{ port }}}}" }}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg(wild_port);
+
+    // 1. Live wildcard preview domain with `RUNTREE_PUBLIC_DOMAIN=preview.example.test` and `RUNTREE_TLS=off`.
+    let wild_envs = [
+        ("RUNTREE_PUBLIC_DOMAIN", "preview.example.test"),
+        ("RUNTREE_TLS", "off"),
+    ];
+    let dry_wild = cli_json_with_env(
+        &repo,
+        &state_wild,
+        &["start", "web=local", "api=local", "--dry-run"],
+        &wild_envs,
+        0,
+    );
+    let web_pub = dry_wild["services"]["web"]["route"]["publicUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let api_pub = dry_wild["services"]["api"]["route"]["publicUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let web_local = dry_wild["services"]["web"]["route"]["localUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let api_local = dry_wild["services"]["api"]["route"]["localUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(web_pub, api_pub);
+    for pub_url in [&web_pub, &api_pub] {
+        let host = pub_url
+            .strip_prefix("https://")
+            .unwrap_or_else(|| panic!("expected https:// publicUrl, got {pub_url}"));
+        let label = host
+            .strip_suffix(".preview.example.test")
+            .unwrap_or_else(|| panic!("expected .preview.example.test suffix, got {host}"));
+        assert!(
+            !label.is_empty() && !label.contains('.'),
+            "wildcard preview label must be a single flattened DNS label: {label}"
+        );
+    }
+    assert!(
+        web_local.starts_with("http://") && web_local.contains(&format!(":{wild_port}")),
+        "localUrl must remain preserved alongside publicUrl: {web_local}"
+    );
+    assert!(
+        api_local.starts_with("http://") && api_local.contains(&format!(":{wild_port}")),
+        "localUrl must remain preserved alongside publicUrl: {api_local}"
+    );
+
+    let live_wild = cli_json_with_env(
+        &repo,
+        &state_wild,
+        &["start", "web=local", "api=local", "--compact"],
+        &wild_envs,
+        0,
+    );
+    let wild_id = live_wild["id"].as_str().unwrap().to_string();
+    assert_eq!(live_wild["services"]["web"]["url"], web_pub);
+    assert_eq!(live_wild["services"]["api"]["url"], api_pub);
+
+    let web_host = web_pub.strip_prefix("https://").unwrap();
+    let api_host = api_pub.strip_prefix("https://").unwrap();
+
+    // Direct `Host: <label>.preview.example.test` routes to each service.
+    let direct_web = raw_http_get(wild_port, web_host, "/");
+    assert!(direct_web.starts_with("HTTP/1.1 200"), "{direct_web}");
+    assert!(direct_web.contains("svc=WEB"), "{direct_web}");
+    assert!(direct_web.contains("xfp=https"), "{direct_web}");
+
+    let direct_api = raw_http_get(wild_port, api_host, "/");
+    assert!(direct_api.starts_with("HTTP/1.1 200"), "{direct_api}");
+    assert!(direct_api.contains("svc=API"), "{direct_api}");
+
+    // `Host: 127.0.0.1` + allowlisted `X-Forwarded-Host: <label>.preview.example.test` routes cleanly,
+    // preserves `X-Forwarded-Proto: https`, rewrites eligible `Set-Cookie` to `Domain=preview.example.test`,
+    // and skips `__Host-` cookies.
+    let xfh_api = raw_http_get_with_headers(
+        wild_port,
+        "127.0.0.1",
+        "/via-gw",
+        &[
+            ("X-Forwarded-Host", api_host),
+            ("X-Forwarded-Proto", "https"),
+        ],
+    );
+    assert!(xfh_api.starts_with("HTTP/1.1 200"), "{xfh_api}");
+    assert!(xfh_api.contains("svc=API"), "{xfh_api}");
+    assert!(xfh_api.contains("xfp=https"), "{xfh_api}");
+    let cookie_lines: Vec<&str> = xfh_api
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .collect();
+    assert!(
+        cookie_lines.iter().any(|l| l.contains("sid=abc123")
+            && l.to_ascii_lowercase()
+                .contains("domain=preview.example.test")),
+        "expected sid cookie rewritten to Domain=preview.example.test: {cookie_lines:?}"
+    );
+    let host_cookie = cookie_lines
+        .iter()
+        .find(|l| l.contains("__Host-csrf=xyz789"))
+        .expect("missing __Host-csrf cookie");
+    assert!(
+        !host_cookie.to_ascii_lowercase().contains("domain="),
+        "__Host- cookie must NEVER receive Domain attribute: {host_cookie}"
+    );
+
+    // Spoofed `Host: 127.0.0.1` + `X-Forwarded-Host: evil.test` is rejected with 403.
+    let spoofed = raw_http_get_with_headers(
+        wild_port,
+        "127.0.0.1",
+        "/steal",
+        &[("X-Forwarded-Host", "evil.test")],
+    );
+    assert!(
+        spoofed.starts_with("HTTP/1.1 403"),
+        "expected 403 Forbidden for untrusted X-Forwarded-Host: {spoofed}"
+    );
+
+    cli_json(
+        &repo,
+        &state_wild,
+        &["stop", "--id", &wild_id, "--compact"],
+        0,
+    );
+
+    // 2. Normal local mode (without `RUNTREE_PUBLIC_DOMAIN` / `RUNTREE_PUBLIC_URL`) completely ignores `X-Forwarded-Host`.
+    let local_port = free_port();
+    write_cfg(local_port);
+    let live_local = cli_json_with_env(
+        &repo,
+        &state_local,
+        &["start", "web=local", "api=local", "--no-tls", "--compact"],
+        &[],
+        0,
+    );
+    let local_id = live_local["id"].as_str().unwrap().to_string();
+    let local_web_host = live_local["services"]["web"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_string();
+    let local_api_host = live_local["services"]["api"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_string();
+
+    let local_xfh_evil = raw_http_get_with_headers(
+        local_port,
+        "127.0.0.1",
+        "/",
+        &[("X-Forwarded-Host", "evil.test")],
+    );
+    assert!(
+        local_xfh_evil.starts_with("HTTP/1.1 200"),
+        "normal local mode must ignore X-Forwarded-Host instead of 403: {local_xfh_evil}"
+    );
+    assert!(
+        !local_xfh_evil.contains("evil.test"),
+        "ignored X-Forwarded-Host must not be forwarded downstream: {local_xfh_evil}"
+    );
+
+    let local_host_wins = raw_http_get_with_headers(
+        local_port,
+        &local_web_host,
+        "/",
+        &[(
+            "X-Forwarded-Host",
+            local_api_host.split(':').next().unwrap(),
+        )],
+    );
+    assert!(
+        local_host_wins.starts_with("HTTP/1.1 200") && local_host_wins.contains("svc=WEB"),
+        "normal local mode must route strictly by Host, ignoring X-Forwarded-Host: {local_host_wins}"
+    );
+    cli_json(
+        &repo,
+        &state_local,
+        &["stop", "--id", &local_id, "--compact"],
+        0,
+    );
+
+    // 3. Optional multi-dot opt-in via `RUNTREE_PUBLIC_URL=https://{host}.preview.example.test`
+    //    mints per-service public URLs and routes cleanly.
+    let multidot_port = free_port();
+    write_cfg(multidot_port);
+    let multidot_envs = [
+        ("RUNTREE_PUBLIC_URL", "https://{host}.preview.example.test"),
+        ("RUNTREE_TLS", "off"),
+    ];
+    let live_md = cli_json_with_env(
+        &repo,
+        &state_multidot,
+        &["start", "web=local", "api=local", "--compact"],
+        &multidot_envs,
+        0,
+    );
+    let md_id = live_md["id"].as_str().unwrap().to_string();
+    let md_web_url = live_md["services"]["web"]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let md_api_url = live_md["services"]["api"]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(md_web_url, md_api_url);
+    assert!(
+        md_web_url.starts_with("https://") && md_web_url.ends_with(".preview.example.test"),
+        "unexpected multi-dot web url: {md_web_url}"
+    );
+    assert!(
+        md_api_url.starts_with("https://") && md_api_url.ends_with(".preview.example.test"),
+        "unexpected multi-dot api url: {md_api_url}"
+    );
+    let md_web_host = md_web_url.strip_prefix("https://").unwrap();
+    let md_api_host = md_api_url.strip_prefix("https://").unwrap();
+    assert!(
+        md_api_host
+            .strip_suffix(".preview.example.test")
+            .unwrap()
+            .contains('.'),
+        "expected multi-dot hostname prefix for `{{host}}` opt-in: {md_api_host}"
+    );
+
+    let md_web_resp = raw_http_get(multidot_port, md_web_host, "/");
+    assert!(
+        md_web_resp.starts_with("HTTP/1.1 200") && md_web_resp.contains("svc=WEB"),
+        "{md_web_resp}"
+    );
+    let md_api_resp = raw_http_get_with_headers(
+        multidot_port,
+        "127.0.0.1",
+        "/",
+        &[("X-Forwarded-Host", md_api_host)],
+    );
+    assert!(
+        md_api_resp.starts_with("HTTP/1.1 200") && md_api_resp.contains("svc=API"),
+        "{md_api_resp}"
+    );
+
+    cli_json(
+        &repo,
+        &state_multidot,
+        &["stop", "--id", &md_id, "--compact"],
+        0,
+    );
 }

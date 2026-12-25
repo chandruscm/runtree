@@ -2381,3 +2381,586 @@ services:
 
     cli_json(&repo, &state, &["stop", "--id", &run_id, "--compact"], 0);
 }
+
+fn short_ephemeral_xdg() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("rtci")
+        .tempdir_in("/tmp")
+        .expect("short /tmp XDG_RUNTIME_DIR")
+}
+
+fn assert_no_ephemeral_dirs(xdg: &std::path::Path) {
+    let remaining: Vec<_> = fs::read_dir(xdg)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("rt-eph-"))
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "expected zero lingering rt-eph-* dirs in {}, found: {remaining:?}",
+        xdg.display()
+    );
+}
+
+fn pid_is_alive(pid: i32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn ephemeral_ci_passing_exec_and_start_ephemeral_exec_with_reports_and_clean_teardown() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let xdg = short_ephemeral_xdg();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+with open(".api.pid", "w") as f:
+    f.write(str(os.getpid()))
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"CI_API_OK"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"version: 1
+project: ci-pass-demo
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 srv.py"
+        env:
+          SVC_ONLY_VAR: "from-api-env"
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          bodyContains: "CI_API_OK"
+          timeout: 10s
+        verify:
+          ping:
+            http: "{{ internalUrl }}/ping"
+            bodyContains: "CI_API_OK"
+presets:
+  local:
+    api: local
+"#,
+    )
+    .unwrap();
+
+    // 1. `runtree ci -p local -- <cmd>` passes worktree `RUNTREE_URL_API`, writes JUnit + Markdown,
+    //    and leaves zero lingering service processes or ephemeral state dirs.
+    let junit1 = tmp.path().join("ci1.xml");
+    let md1 = tmp.path().join("ci1.md");
+    let out1 = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .args([
+            "ci",
+            "-p",
+            "local",
+            "--junit",
+            junit1.to_str().unwrap(),
+            "--summary-markdown",
+            md1.to_str().unwrap(),
+            "--json",
+            "--",
+            "python3",
+            "-c",
+            "import os, urllib.request; url=os.environ['RUNTREE_URL_API']; body=urllib.request.urlopen(url+'/ok', timeout=5).read().decode(); assert body == 'CI_API_OK', body; print('EXEC_WORKTREE_OK')",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "runtree ci failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let report1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(report1["ok"], true);
+    assert_eq!(report1["exitCode"], 0);
+    assert_eq!(report1["startupOk"], true);
+    assert_eq!(report1["verifyOk"], true);
+    assert_eq!(report1["exec"]["ok"], true);
+    assert!(
+        report1["exec"]["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("EXEC_WORKTREE_OK")
+    );
+
+    let xml1 = fs::read_to_string(&junit1).unwrap();
+    assert!(xml1.starts_with("<?xml version=\"1.0\""), "{xml1}");
+    assert!(xml1.contains("failures=\"0\""), "{xml1}");
+    assert!(xml1.contains("classname=\"runtree.startup\""), "{xml1}");
+    assert!(xml1.contains("classname=\"runtree.verify\""), "{xml1}");
+    assert!(xml1.contains("classname=\"runtree.exec\""), "{xml1}");
+
+    let md1_text = fs::read_to_string(&md1).unwrap();
+    assert!(md1_text.contains("## runtree CI Summary"), "{md1_text}");
+    assert!(md1_text.contains("PASS (exit `0`)"), "{md1_text}");
+
+    let api_pid1: i32 = fs::read_to_string(repo.join(".api.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !pid_is_alive(api_pid1),
+        "service pid {api_pid1} lingered after runtree ci"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+
+    // 2. `runtree start -p local --ephemeral --exec -s api -- <cmd>` passes service-specific env,
+    //    writes JUnit + Markdown, and tears down cleanly.
+    let junit2 = tmp.path().join("ci2.xml");
+    let md2 = tmp.path().join("ci2.md");
+    let out2 = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .args([
+            "start",
+            "-p",
+            "local",
+            "--ephemeral",
+            "--exec",
+            "-s",
+            "api",
+            "--junit",
+            junit2.to_str().unwrap(),
+            "--summary-markdown",
+            md2.to_str().unwrap(),
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "test \"$SVC_ONLY_VAR\" = \"from-api-env\" && echo SVC_ENV_OK",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "start --ephemeral --exec failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(report2["ok"], true);
+    assert_eq!(report2["exec"]["service"], "api");
+    assert!(
+        fs::read_to_string(&junit2)
+            .unwrap()
+            .contains("failures=\"0\"")
+    );
+    assert!(
+        fs::read_to_string(&md2)
+            .unwrap()
+            .contains("PASS (exit `0`)")
+    );
+    let api_pid2: i32 = fs::read_to_string(repo.join(".api.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !pid_is_alive(api_pid2),
+        "service pid {api_pid2} lingered after start --ephemeral --exec"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+}
+
+#[test]
+fn ephemeral_ci_verify_only_diagnostics_policy_and_verify_failure() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let xdg = short_ephemeral_xdg();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_preparation_repo(&repo);
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+print("VERIFY_SERVICE_BOOTED", flush=True)
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/verify" and os.path.exists(".fail_verify"):
+            body = b"VERIFY_BROKEN"
+            self.send_response(500)
+        else:
+            body = b"VERIFY_HEALTHY"
+            self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"version: 1
+project: ci-verify-only
+routing:
+  mode: direct
+  host: 127.0.0.1
+services:
+  api:
+    environments:
+      local:
+        command: "python3 srv.py"
+        route: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          bodyContains: "VERIFY_HEALTHY"
+          timeout: 10s
+        verify:
+          smoke:
+            http: "{{ internalUrl }}/verify"
+            bodyContains: "VERIFY_HEALTHY"
+"#,
+    )
+    .unwrap();
+
+    // 1. Passing verify-only under default `--diagnostics-on failure`: exits 0, writes JUnit,
+    //    does NOT populate `--diagnostics-dir`.
+    let junit_pass = tmp.path().join("verify-pass.xml");
+    let diag_default = tmp.path().join("diag-default");
+    let pass_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .args([
+            "ci",
+            "api=local",
+            "--junit",
+            junit_pass.to_str().unwrap(),
+            "--diagnostics-dir",
+            diag_default.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "verify-only pass failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    assert!(
+        fs::read_to_string(&junit_pass)
+            .unwrap()
+            .contains("failures=\"0\"")
+    );
+    assert!(
+        !diag_default.join("summary.json").exists(),
+        "default --diagnostics-on failure must not write diagnostics on passing run"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+
+    // 2. Passing verify-only under `--diagnostics-on always`: exits 0 and DOES write diagnostics.
+    let diag_always = tmp.path().join("diag-always");
+    let always_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .args([
+            "ci",
+            "api=local",
+            "--diagnostics-dir",
+            diag_always.to_str().unwrap(),
+            "--diagnostics-on",
+            "always",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(always_out.status.code(), Some(0));
+    assert!(diag_always.join("summary.json").is_file());
+    assert!(diag_always.join("logs").join("api.log").is_file());
+    assert!(diag_always.join("traffic.json").is_file());
+    assert_no_ephemeral_dirs(xdg.path());
+
+    // 3. Failing verify check exits with `ExitCode::ReadyTimeout` (6) and populates diagnostics.
+    fs::write(repo.join(".fail_verify"), "1").unwrap();
+    let junit_fail = tmp.path().join("verify-fail.xml");
+    let diag_fail = tmp.path().join("diag-fail");
+    let fail_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .args([
+            "ci",
+            "api=local",
+            "--junit",
+            junit_fail.to_str().unwrap(),
+            "--diagnostics-dir",
+            diag_fail.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(runtree_protocol::ExitCode::ReadyTimeout.as_i32()),
+        "expected verify failure exit code 6: stdout={} stderr={}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_report: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_report["ok"], false);
+    assert_eq!(fail_report["verifyOk"], false);
+    assert!(
+        fs::read_to_string(&junit_fail)
+            .unwrap()
+            .contains("failures=\"1\"")
+    );
+    assert!(diag_fail.join("summary.json").is_file());
+    assert!(diag_fail.join("logs").join("api.log").is_file());
+    assert!(diag_fail.join("traffic.json").is_file());
+    let api_log = fs::read_to_string(diag_fail.join("logs").join("api.log")).unwrap();
+    assert!(
+        api_log.contains("VERIFY_SERVICE_BOOTED"),
+        "expected service log capture in diagnostics: {api_log}"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
+}
+
+#[test]
+fn ephemeral_ci_failing_command_redacts_secret_canary_across_all_artifacts() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let xdg = short_ephemeral_xdg();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_preparation_repo(&repo);
+
+    let canary = "CANARY_TOP_SECRET_9f8e7d6c5b4a";
+    let proxy_port = free_port();
+
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, socketserver
+
+sec = os.environ.get("CANARY_SECRET", "")
+print(f"BOOT_LOG token={sec}", flush=True)
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/boom"):
+            body = f"ERROR token={sec}".encode()
+            self.send_response(500)
+        else:
+            body = b"OK"
+            self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with S(("127.0.0.1", int(os.environ["PORT"])), H) as srv:
+    srv.serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("fail_cmd.py"),
+        r#"import os, socket, sys, urllib.parse
+
+sec = os.environ["CANARY_SECRET"]
+url = urllib.parse.urlparse(os.environ["RUNTREE_URL_API"])
+port = url.port or 80
+host = url.hostname
+# Send a failing 500 request through the reverse proxy containing the secret in the path.
+with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+    req = f"GET /boom/{sec} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    s.sendall(req.encode())
+    s.recv(4096)
+
+print(f"STDOUT_LEAK {sec}", flush=True)
+print(f"STDERR_LEAK {sec}", file=sys.stderr, flush=True)
+sys.exit(42)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: ci-secret-redact
+routing:
+  mode: proxy
+  https: false
+  port: {proxy_port}
+services:
+  api:
+    environments:
+      local:
+        command: "python3 srv.py"
+        envPassthrough: [CANARY_SECRET]
+        secrets: [CANARY_SECRET]
+        route: true
+        ready:
+          http: "{{{{ internalUrl }}}}/health"
+          bodyContains: "OK"
+          timeout: 10s
+presets:
+  local:
+    api: local
+"#
+        ),
+    )
+    .unwrap();
+
+    let junit = tmp.path().join("fail.xml");
+    let md = tmp.path().join("fail.md");
+    let diag = tmp.path().join("diag");
+    let out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .env("CANARY_SECRET", canary)
+        .args([
+            "ci",
+            "-p",
+            "local",
+            "-s",
+            "api",
+            "--junit",
+            junit.to_str().unwrap(),
+            "--summary-markdown",
+            md.to_str().unwrap(),
+            "--diagnostics-dir",
+            diag.to_str().unwrap(),
+            "--json",
+            "--",
+            "python3",
+            "fail_cmd.py",
+        ])
+        .output()
+        .unwrap();
+
+    // Exact command exit code preserved (42).
+    assert_eq!(
+        out.status.code(),
+        Some(42),
+        "expected exact command exit code 42: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cli_stdout = String::from_utf8_lossy(&out.stdout);
+    let cli_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !cli_stdout.contains(canary),
+        "secret canary leaked in CLI stdout: {cli_stdout}"
+    );
+    assert!(
+        !cli_stderr.contains(canary),
+        "secret canary leaked in CLI stderr: {cli_stderr}"
+    );
+
+    let artifact_files = [
+        ("junit.xml", junit),
+        ("summary.md", md),
+        ("summary.json", diag.join("summary.json")),
+        ("logs/api.log", diag.join("logs").join("api.log")),
+        ("traffic.json", diag.join("traffic.json")),
+    ];
+    for (label, path) in &artifact_files {
+        assert!(
+            path.is_file(),
+            "missing artifact {label} at {}",
+            path.display()
+        );
+        let content = fs::read_to_string(path).unwrap();
+        assert!(!content.is_empty(), "artifact {label} should not be empty");
+        assert!(
+            !content.contains(canary),
+            "secret canary leaked in {label}: {content}"
+        );
+    }
+
+    // Confirm redaction actively replaced the canary in captured logs, traffic, JUnit, and summary.
+    let redacted = runtree_protocol::REDACTED;
+    let api_log = fs::read_to_string(diag.join("logs").join("api.log")).unwrap();
+    assert!(api_log.contains(redacted), "{api_log}");
+    let traffic = fs::read_to_string(diag.join("traffic.json")).unwrap();
+    assert!(traffic.contains(redacted), "{traffic}");
+    let summary_json = fs::read_to_string(diag.join("summary.json")).unwrap();
+    assert!(summary_json.contains(redacted), "{summary_json}");
+    let junit_text = fs::read_to_string(&artifact_files[0].1).unwrap();
+    assert!(junit_text.contains(redacted), "{junit_text}");
+    assert_no_ephemeral_dirs(xdg.path());
+}

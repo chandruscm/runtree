@@ -2044,3 +2044,120 @@ services:
         "must not echo raw command input: {tpl_err}"
     );
 }
+
+#[test]
+fn machine_worktree_base_dir_auto_namespaces_expands_repo_and_honors_cli_override() {
+    let tmp = TempDir::new().unwrap();
+    let repo_one = tmp.path().join("repo-one");
+    let repo_two = tmp.path().join("repo-two");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo_one).unwrap();
+    fs::create_dir_all(&repo_two).unwrap();
+
+    for (repo, name) in [(&repo_one, "repo-one"), (&repo_two, "repo-two")] {
+        run_git(repo, &["init", "-q", "-b", "main"]);
+        run_git(repo, &["config", "user.email", "test@example.test"]);
+        run_git(repo, &["config", "user.name", "Test"]);
+        fs::write(
+            repo.join("runtree.yaml"),
+            format!(
+                "version: 1\nproject: {name}\nservices:\n  app:\n    environments:\n      local: {{ command: 'sleep 10' }}\n"
+            ),
+        )
+        .unwrap();
+        run_git(repo, &["add", "runtree.yaml"]);
+        run_git(repo, &["commit", "-q", "-m", "init"]);
+    }
+
+    // 1. Default sibling layout `../<repo>-worktrees/<slug>` is unchanged when machine `worktree.baseDir` is unset.
+    let sibling = cli_json(&repo_one, &state, &["wt", "new", "default-feat"], 0);
+    let sibling_path = PathBuf::from(sibling["worktree"]["path"].as_str().unwrap());
+    let expected_sibling = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("repo-one-worktrees")
+        .join("default-feat");
+    assert_eq!(
+        sibling_path.canonicalize().unwrap(),
+        expected_sibling,
+        "sibling default layout changed: {sibling}"
+    );
+
+    // 2. Machine `worktree.baseDir: <dir>` auto-namespaces as `<dir>/<repo>-<hash8>/<slug>` across two
+    //    distinct repos sharing the exact same branch name without collision.
+    let shared_base = tmp.path().join("central-wt");
+    write_machine_config(
+        &state,
+        &format!("worktree:\n  baseDir: \"{}\"\n", shared_base.display()),
+    );
+    let wt1 = cli_json(&repo_one, &state, &["wt", "new", "shared-feat"], 0);
+    let wt2 = cli_json(&repo_two, &state, &["wt", "new", "shared-feat"], 0);
+    let p1 = PathBuf::from(wt1["worktree"]["path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    let p2 = PathBuf::from(wt2["worktree"]["path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_ne!(p1, p2);
+    let canon_base = shared_base.canonicalize().unwrap();
+    for (p, repo, slug_prefix) in [(&p1, &repo_one, "repo-one-"), (&p2, &repo_two, "repo-two-")] {
+        let rel = p.strip_prefix(&canon_base).unwrap();
+        let comps: Vec<_> = rel.components().collect();
+        assert_eq!(
+            comps.len(),
+            2,
+            "expected <repo>-<hash8>/<slug>, got {rel:?}"
+        );
+        let ns = comps[0].as_os_str().to_str().unwrap();
+        let hash8 = &runtree_core::worktree_state::fnv1a64_hex(
+            &repo.canonicalize().unwrap().to_string_lossy(),
+        )[..8];
+        assert_eq!(ns, format!("{slug_prefix}{hash8}"));
+        assert_eq!(comps[1].as_os_str().to_str().unwrap(), "shared-feat");
+    }
+
+    // 3. Machine `worktree.baseDir` containing `{repo}` expands `{repo}` directly without hash suffix.
+    let template_base = tmp.path().join("templated-wt");
+    write_machine_config(
+        &state,
+        &format!(
+            "worktree:\n  baseDir: \"{}/{{repo}}\"\n",
+            template_base.display()
+        ),
+    );
+    let wt_tpl = cli_json(&repo_one, &state, &["wt", "new", "tpl-feat"], 0);
+    let p_tpl = PathBuf::from(wt_tpl["worktree"]["path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        p_tpl,
+        template_base
+            .canonicalize()
+            .unwrap()
+            .join("repo-one")
+            .join("tpl-feat")
+    );
+
+    // 4. CLI `--base-dir` overrides machine `worktree.baseDir` for one-offs.
+    let cli_override = tmp.path().join("oneoff-wt");
+    let wt_cli = cli_json(
+        &repo_one,
+        &state,
+        &[
+            "wt",
+            "new",
+            "override-feat",
+            "--base-dir",
+            cli_override.to_str().unwrap(),
+        ],
+        0,
+    );
+    let p_cli = PathBuf::from(wt_cli["worktree"]["path"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        p_cli,
+        cli_override.canonicalize().unwrap().join("override-feat")
+    );
+}

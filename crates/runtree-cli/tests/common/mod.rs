@@ -36,6 +36,9 @@ impl Drop for DaemonGuard {
         } else if let Some(ref sock) = self.socket_path {
             let mut cmd = Command::new(runtree_bin());
             cmd.env("RUNTREE_DAEMON_SOCKET", sock);
+            if let Some(parent) = sock.parent() {
+                cmd.env("HOME", parent);
+            }
             (cmd, sock.parent().map(|p| p.join("daemon.json")))
         } else {
             return;
@@ -88,9 +91,31 @@ pub fn runtree_bin() -> &'static str {
 pub fn state_command(state: &Path) -> Command {
     let mut cmd = Command::new(runtree_bin());
     cmd.env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", state)
         .arg("--state-dir")
         .arg(state);
     cmd
+}
+
+/// Returns the isolated machine-wide user config path (`$HOME/.runtree/config.yaml`)
+/// used by [`state_command`].
+pub fn machine_config_path(state: &Path) -> PathBuf {
+    state.join(".runtree").join("config.yaml")
+}
+
+/// Writes an isolated `$HOME/.runtree/config.yaml` under `state` with private permissions
+/// (`0o700` on `$HOME/.runtree`, `0o600` on `config.yaml`) matching runtree's security checks.
+#[cfg(unix)]
+pub fn write_machine_config(state: &Path, yaml: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = state.join(".runtree");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("config.yaml");
+    fs::write(&path, yaml).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
 }
 
 /// Allocates a collision-free loopback port outside the macOS/Linux OS ephemeral ranges

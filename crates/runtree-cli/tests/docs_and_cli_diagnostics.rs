@@ -16,6 +16,7 @@ fn run_runtree(cwd: &Path, state_dir: &Path, args: &[&str]) -> Output {
         .current_dir(cwd)
         .env_remove("RUNTREE_DAEMON_SOCKET")
         .env("RUNTREE_HOME", state_dir)
+        .env("HOME", state_dir)
         .output()
         .expect("failed to run runtree binary")
 }
