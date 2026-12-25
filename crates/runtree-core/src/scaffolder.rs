@@ -51,6 +51,7 @@ impl InitPlan {
         mode: Option<ConfigMode>,
         template: Template<'_>,
     ) -> RuntreeResult<Self> {
+        let is_copy = matches!(template, Template::Copy(_));
         let body = match template {
             Template::Copy(source) => {
                 fs::read_to_string(source).map_err(|e| io_error(source, e))?
@@ -99,6 +100,17 @@ impl InitPlan {
                     )
                 })?;
                 object.insert("configMode".into(), mode.name().into());
+                if is_copy {
+                    for key in ["open", "proxy", "policy", "limits", "runtime"] {
+                        object.remove(key);
+                    }
+                    if let Some(wt) = object
+                        .get_mut("worktree")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        wt.remove("baseDir");
+                    }
+                }
                 if crate::config::parse_yaml(&document).ok().as_ref() != Some(&expected) {
                     document = serde_yaml_ng::to_string(&expected).map_err(|_| {
                         RuntreeError::new(
@@ -183,4 +195,59 @@ fn io_error(path: &Path, e: std::io::Error) -> RuntreeError {
         format!("{}: {e}", path.display()),
         ExitCode::GeneralError,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_plan_copy_personal_strips_machine_and_preference_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("runtree.yaml");
+        fs::write(
+            &src,
+            r#"
+version: 1
+project: demo
+open:
+  trustedSchemes: [evil]
+proxy:
+  enabled: true
+policy:
+  confirmMode: deny-all
+limits:
+  maxActiveRuns: 1
+runtime:
+  allowExternalReuse: false
+worktree:
+  baseDir: /tmp/wt
+  copy: [.env]
+services:
+  app:
+    environments:
+      local:
+        command: ./app
+"#,
+        )
+        .unwrap();
+        let plan = InitPlan::new(
+            dir.path().join("runtree.local.yaml"),
+            dir.path(),
+            Some(ConfigMode::Merge),
+            Template::Copy(&src),
+        )
+        .unwrap();
+        let parsed = crate::config::parse_yaml(&plan.content).unwrap();
+        let obj = parsed.as_object().unwrap();
+        for forbidden in ["open", "proxy", "policy", "limits", "runtime"] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "expected `{forbidden}` to be stripped from copied personal config"
+            );
+        }
+        assert!(obj["worktree"].get("baseDir").is_none());
+        assert_eq!(obj["worktree"]["copy"], serde_json::json!([".env"]));
+        assert_eq!(obj["configMode"], "merge");
+    }
 }

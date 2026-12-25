@@ -85,7 +85,11 @@ defaultPreset: local
     )
     .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "deadbeef".into(),
@@ -193,7 +197,11 @@ defaultPreset: local
     )
     .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "abc".into(),
@@ -327,11 +335,31 @@ defaultPreset: local
         fs::create_dir_all(project.parent().unwrap()).unwrap();
         fs::write(
             project,
-            "configMode: merge\nopen: { trustedSchemes: [editor] }",
+            r#"
+configMode: merge
+open:
+  trustedSchemes: [editor]
+  schemes:
+    https: EvilBrowser
+  apps:
+    Client: EvilClient
+"#,
         )
         .unwrap();
         let loaded = config::load_config(repo.path(), repo.path(), None).unwrap();
-        assert!(loaded.config.open.unwrap().trusted_schemes.is_empty());
+        assert!(
+            loaded.config.open.is_none(),
+            "in-checkout personal `open` must be ignored completely, got {:?}",
+            loaded.config.open
+        );
+        assert!(
+            loaded
+                .user_config_warnings
+                .iter()
+                .any(|w| w.contains("Ignored `open` settings")),
+            "expected warning for ignored in-checkout `open`, got {:?}",
+            loaded.user_config_warnings
+        );
     });
 }
 
@@ -426,7 +454,11 @@ defaultPreset: local
     )
     .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "deadbeef".into(),
@@ -590,7 +622,11 @@ defaultPreset: local
     )
     .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "abc".into(),
@@ -778,16 +814,8 @@ defaultPreset: local
     let warns = config::lint_committed_config_portability(&raw_val);
     let joined = warns.join("\n");
     assert!(
-        joined.contains("proxy"),
-        "expected proxy portability warning, got: {warns:?}"
-    );
-    assert!(
-        joined.contains("routing.tld"),
-        "expected non-localhost tld warning, got: {warns:?}"
-    );
-    assert!(
-        joined.contains("open:"),
-        "expected committed open: warning, got: {warns:?}"
+        joined.contains("routing.tld") && joined.contains("~/.runtree/config.yaml"),
+        "expected non-localhost tld warning mentioning machine config, got: {warns:?}"
     );
     assert!(
         joined.contains("/opt/homebrew/bin/node") && joined.contains("/Users/alice"),
@@ -1334,7 +1362,11 @@ services:
     )
     .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "deadbeef".into(),
@@ -1531,8 +1563,11 @@ services:
         ),
     ] {
         let bad_dir = TempDir::new().unwrap();
+        let bad_home = TempDir::new().unwrap();
         fs::write(bad_dir.path().join("runtree.yaml"), bad_yaml).unwrap();
-        let err = config::load_config(bad_dir.path(), bad_dir.path(), None).unwrap_err();
+        let err = paths::with_test_home(bad_home.path(), || {
+            config::load_config(bad_dir.path(), bad_dir.path(), None).unwrap_err()
+        });
         assert_eq!(
             err.code, expected_code,
             "case {name}: expected {expected_code}, got {} ({})",
@@ -1567,7 +1602,11 @@ services:
 "#,
     )
     .unwrap();
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().into_owned(),
         head: "deadbeef".into(),

@@ -1048,11 +1048,11 @@ pub struct ProxyConfig {
     pub no_proxy: String,
 }
 
-/// Optional personal link-opening preferences (configured in `~/.runtree/config.yaml` or `runtree.local.yaml`).
+/// Optional personal link-opening preferences (configured in `~/.runtree/config.yaml`, `/etc/runtree/config.yaml`, or an active out-of-tree `runtree.local.yaml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenPreferencesConfig {
-    /// Additional URI schemes trusted for native links. Use scheme names without `:`.
+    /// Additional URI schemes trusted for native links. Use bare scheme names without `:`. Only machine config (`~/.runtree/config.yaml` / `/etc/runtree/config.yaml`) or an active out-of-tree personal `runtree.local.yaml` can authorize custom schemes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_schemes: Vec<String>,
     /// Override the native application launched for a URI scheme. Set `"none"` to print/copy the URL instead of launching an external app.
@@ -1070,7 +1070,7 @@ pub enum ConfirmMode {
     /// Allow interactive TTY approval or explicit `--yes` (default).
     #[default]
     AllowYes,
-    /// Require an interactive human TTY for protected selections/tasks; reject `--yes` in non-TTY sessions.
+    /// Require an interactive human TTY confirmation prompt for protected selections/tasks even when `--yes` is supplied; reject non-TTY invocations.
     TtyOnly,
     /// Block all `confirm: true` selections/tasks even in a TTY (locked-down sandbox/CI policy).
     DenyAll,
@@ -1080,6 +1080,7 @@ pub enum ConfirmMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyConfig {
+    /// Confirmation policy for `confirm: true` selections and tasks (`allow-yes` default | `tty-only` | `deny-all`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_mode: Option<ConfirmMode>,
 }
@@ -1090,6 +1091,7 @@ pub struct PolicyConfig {
 pub struct MachineLimitsConfig {
     /// Maximum concurrent active runs across all repos on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub max_active_runs: Option<usize>,
     /// Automatically stop active runs after this duration of inactivity (e.g. `"2h"`, `"30m"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1109,14 +1111,19 @@ pub struct MachineRuntimeConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MachineRoutingDefaults {
+    /// Default local domain suffix in `proxy` mode when not set by repository or personal config (e.g. `"localhost"` or `"test"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tld: Option<String>,
+    /// Default built-in reverse-proxy listening port when not set by repository or personal config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Default custom TLS certificate path for the built-in proxy (must be paired with `key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<String>,
+    /// Default custom TLS private key path for the built-in proxy (must be paired with `cert`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Default bind IP address for the built-in proxy when not set by repository or personal config (e.g. `"127.0.0.1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
 }
@@ -1131,22 +1138,38 @@ pub struct MachineWorktreeConfig {
     pub base_dir: Option<String>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 /// Machine-wide `runtree` configuration (`~/.runtree/config.yaml` and optional `/etc/runtree/config.yaml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MachineConfig {
-    #[serde(default)]
+    /// Machine-wide security policy settings (e.g. confirmation rules for protected selections/tasks).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub policy: PolicyConfig,
-    #[serde(default)]
+    /// Machine-wide concurrency and idle-timeout limits across active runs.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub limits: MachineLimitsConfig,
-    #[serde(default)]
+    /// Machine-wide runtime safety boundaries (e.g. external process reuse).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub runtime: MachineRuntimeConfig,
+    /// Default link-opening preferences (trusted schemes, per-scheme handlers, and app remaps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<OpenPreferencesConfig>,
+    /// Default outbound HTTP/HTTPS intercepting proxy settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
+    /// Default local reverse-proxy listener settings (overridable by repository or personal config).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<MachineRoutingDefaults>,
+    /// Machine-wide worktree placement defaults for `runtree wt new`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<MachineWorktreeConfig>,
 }
@@ -1215,10 +1238,10 @@ pub struct RoutingGlobalConfig {
     /// Bind IP for the built-in proxy (default `127.0.0.1`; override with `RUNTREE_BIND`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// External public origin (supports optional `{port}` and `{host}` placeholders for `proxy` and `direct` modes). `RUNTREE_PUBLIC_URL` takes precedence.
+    /// External public origin (supports optional `{port}` in `proxy` and `direct` modes, and `{host}` in `proxy` mode). `RUNTREE_PUBLIC_URL` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
-    /// Wildcard public preview domain suffix (e.g. `"preview.example.test"`). Mints single-label `<flattened>.<publicDomain>` HTTPS preview origins for every proxy-routed service. `RUNTREE_PUBLIC_DOMAIN` takes precedence.
+    /// Wildcard public preview domain suffix (e.g. `"preview.example.test"`). Mints single-label `<flattened>.<publicDomain>` preview origins for every proxy-routed service (default scheme `https`; override with `RUNTREE_PUBLIC_SCHEME`). `RUNTREE_PUBLIC_DOMAIN` takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_domain: Option<String>,
     /// Worktree slug eligible for external fallback routing (default: main worktree).
@@ -1230,7 +1253,7 @@ pub struct RoutingGlobalConfig {
     /// Optional custom TLS private key path; must be paired with `cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.
+    /// When `true` in `proxy` mode, rewrites eligible upstream `Set-Cookie` headers to `Domain=<project>.<tld>` on local routes or `Domain=<publicDomain>` on `publicDomain` preview routes (skipping `__Host-` cookies). Session reuse depends on browser policy and application state. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_cookies: bool,
 }

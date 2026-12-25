@@ -1,12 +1,13 @@
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use runtree_protocol::{
     ConfirmMode, ExitCode, MachineConfig, MachineRoutingDefaults, OpenPreferencesConfig,
     ProxyConfig, RuntreeError, RuntreeResult, parse_age_duration_secs,
 };
+use serde_json::Value;
 
 #[cfg(test)]
 struct TestMachineOverride {
@@ -69,6 +70,7 @@ pub struct EffectiveMachineConfig {
     pub worktree_base_dir: Option<String>,
     pub open: Option<OpenPreferencesConfig>,
     pub proxy: Option<ProxyConfig>,
+    pub(crate) proxy_raw: Option<Value>,
     pub routing: MachineRoutingDefaults,
     pub warnings: Vec<String>,
 }
@@ -88,6 +90,7 @@ impl Default for EffectiveMachineConfig {
             worktree_base_dir: None,
             open: None,
             proxy: None,
+            proxy_raw: None,
             routing: MachineRoutingDefaults::default(),
             warnings: Vec::new(),
         }
@@ -111,7 +114,8 @@ impl EffectiveMachineConfig {
 }
 
 /// Deep-merges two optional `OpenPreferencesConfig` layers (`overlay` overrides `base` for
-/// `schemes` and `apps`, and `trusted_schemes` are unioned in order without case-insensitive duplicates).
+/// `schemes` and `apps` case-insensitively, and `trusted_schemes` are unioned in order without
+/// case-insensitive duplicates).
 pub(crate) fn merge_open_preferences(
     base: Option<OpenPreferencesConfig>,
     overlay: Option<OpenPreferencesConfig>,
@@ -122,9 +126,15 @@ pub(crate) fn merge_open_preferences(
         (None, Some(o)) => Some(o),
         (Some(mut merged), Some(ov)) => {
             for (k, v) in ov.schemes {
+                merged
+                    .schemes
+                    .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(k.trim()));
                 merged.schemes.insert(k, v);
             }
             for (k, v) in ov.apps {
+                merged
+                    .apps
+                    .retain(|existing, _| !existing.trim().eq_ignore_ascii_case(k.trim()));
                 merged.apps.insert(k, v);
             }
             for scheme in ov.trusted_schemes {
@@ -141,6 +151,52 @@ pub(crate) fn merge_open_preferences(
     }
 }
 
+/// Field-level merge for raw `proxy` JSON objects across `/etc`, `$HOME`, and personal config.
+/// Explicit `null` in `overlay` clears any lower-layer proxy configuration.
+pub(crate) fn merge_proxy_raw(base: Option<Value>, overlay: Option<Value>) -> Option<Value> {
+    match (base, overlay) {
+        (base, None) => base,
+        (_, Some(Value::Null)) => None,
+        (None | Some(Value::Null), Some(ov)) => Some(ov),
+        (Some(Value::Object(mut base_map)), Some(Value::Object(ov_map))) => {
+            for (k, v) in ov_map {
+                base_map.insert(k, v);
+            }
+            Some(Value::Object(base_map))
+        }
+        (_, Some(ov)) => Some(ov),
+    }
+}
+
+struct ParsedMachineLayer {
+    config: MachineConfig,
+    proxy_raw: Option<Value>,
+    open_explicit_null: bool,
+}
+
+fn sanitize_serde_error(err: &serde_json::Error) -> String {
+    let msg = err.to_string();
+    for prefix in ["invalid type: string \"", "invalid value: string \""] {
+        if let Some(start) = msg.find(prefix) {
+            let value_start = start + prefix.len();
+            let rest = &msg[value_start..];
+            let mut escaped = false;
+            for (idx, ch) in rest.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    let before = &msg[..start + prefix.len() - 2];
+                    let after = &rest[idx + 1..];
+                    return format!("{before}{after}");
+                }
+            }
+        }
+    }
+    msg
+}
+
 fn insecure_path_error(path: &Path, reason: &str, hint: &str) -> RuntreeError {
     RuntreeError::new(
         "INSECURE_PATH",
@@ -151,58 +207,168 @@ fn insecure_path_error(path: &Path, reason: &str, hint: &str) -> RuntreeError {
     .with_hint(hint)
 }
 
-fn parse_and_validate_machine_yaml(path: &Path, content: &str) -> RuntreeResult<MachineConfig> {
+fn parse_and_validate_machine_yaml(
+    path: &Path,
+    content: &str,
+) -> RuntreeResult<ParsedMachineLayer> {
     let mut raw = super::parse_yaml(content).map_err(|e| super::yaml_error(path, e))?;
     if raw.is_null() {
         raw = serde_json::json!({});
     }
+    let path_str = path.to_string_lossy().into_owned();
     if !raw.is_object() {
         return Err(RuntreeError::new(
             "CONFIG_PARSE_ERROR",
             format!("{}: expected a YAML mapping", path.display()),
             ExitCode::InvalidArgs,
         )
-        .with_detail("path", path.to_string_lossy().into_owned().into())
+        .with_detail("file", path_str.clone().into())
+        .with_detail("path", path_str.into())
         .with_hint("Run `runtree docs --schema machine` to inspect the valid machine configuration format."));
     }
+    let proxy_raw = raw.get("proxy").cloned();
+    let open_explicit_null = raw.get("open").is_some_and(Value::is_null);
     let cfg: MachineConfig = serde_json::from_value(raw).map_err(|e| {
         RuntreeError::new(
             "CONFIG_INVALID",
-            format!("{}: {e}", path.display()),
+            format!("{}: {}", path.display(), sanitize_serde_error(&e)),
             ExitCode::InvalidArgs,
         )
-        .with_detail("path", path.to_string_lossy().into_owned().into())
+        .with_detail("file", path_str.clone().into())
+        .with_detail("path", path_str.clone().into())
         .with_hint(
             "Run `runtree docs --schema machine` to inspect the valid machine configuration format.",
         )
     })?;
-    cfg.validate().map_err(|err| {
-        if err.details.as_ref().and_then(|d| d.get("path")).is_some() {
-            err
-        } else {
-            err.with_detail("path", path.to_string_lossy().into_owned().into())
+    cfg.validate().map_err(|mut err| {
+        err.message = format!("{}: {}", path.display(), err.message);
+        if err.details.as_ref().and_then(|d| d.get("file")).is_none() {
+            err = err.with_detail("file", path_str.clone().into());
         }
+        if err.details.as_ref().and_then(|d| d.get("path")).is_none() {
+            err = err.with_detail("path", path_str.into());
+        }
+        err
     })?;
-    Ok(cfg)
+    Ok(ParsedMachineLayer {
+        config: cfg,
+        proxy_raw,
+        open_explicit_null,
+    })
 }
 
-fn load_system_layer(path: &Path, check_root_uid: bool) -> RuntreeResult<Option<MachineConfig>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(RuntreeError::new(
+fn open_secure_machine_file(
+    path: &Path,
+    hint: &str,
+    layer_label: &str,
+    warn_on_permission_denied: Option<&mut Vec<String>>,
+) -> RuntreeResult<Option<fs::File>> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => Err(insecure_path_error(
+            path,
+            "must be a regular file (symlinks are not allowed)",
+            hint,
+        )),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            if let Some(warnings) = warn_on_permission_denied {
+                warnings.push(format!(
+                    "Skipped {layer_label} machine config at {} (permission denied: {e}); continuing with system/default settings.",
+                    path.display()
+                ));
+                Ok(None)
+            } else {
+                Err(RuntreeError::new(
+                    "CONFIG_READ_ERROR",
+                    format!(
+                        "Failed to open {layer_label} machine config {}: {e}",
+                        path.display()
+                    ),
+                    ExitCode::GeneralError,
+                )
+                .with_detail("path", path.to_string_lossy().into_owned().into()))
+            }
+        }
+        Err(e) => Err(RuntreeError::new(
+            "CONFIG_READ_ERROR",
+            format!(
+                "Failed to open {layer_label} machine config {}: {e}",
+                path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+        .with_detail("path", path.to_string_lossy().into_owned().into())),
+    }
+}
+
+fn load_system_layer(
+    path: &Path,
+    check_root_uid: bool,
+) -> RuntreeResult<Option<ParsedMachineLayer>> {
+    let hint = "Ensure /etc/runtree is a real directory owned by root without group/other write permissions (mode 0755 or stricter) and /etc/runtree/config.yaml is a regular file (not a symlink or hard link) owned by root with mode 0644 or stricter.";
+    let Some(mut file) = open_secure_machine_file(path, hint, "system", None)? else {
+        return Ok(None);
+    };
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let pmeta = fs::symlink_metadata(parent).map_err(|e| {
+            RuntreeError::new(
                 "CONFIG_READ_ERROR",
                 format!(
-                    "Failed to stat system machine config {}: {e}",
-                    path.display()
+                    "Failed to stat system machine config directory {}: {e}",
+                    parent.display()
                 ),
                 ExitCode::GeneralError,
             )
-            .with_detail("path", path.to_string_lossy().into_owned().into()));
+            .with_detail("path", parent.to_string_lossy().into_owned().into())
+        })?;
+        if !pmeta.file_type().is_dir() {
+            return Err(insecure_path_error(
+                parent,
+                "parent directory must be a real directory (symlinks are not allowed)",
+                hint,
+            ));
         }
-    };
-    let hint = "Ensure /etc/runtree/config.yaml is a regular file (not a symlink or hard link) owned by root with mode 0644 or stricter.";
+        if check_root_uid && pmeta.uid() != 0 {
+            return Err(insecure_path_error(
+                parent,
+                &format!(
+                    "parent directory owned by uid {}, expected root (0)",
+                    pmeta.uid()
+                ),
+                hint,
+            ));
+        }
+        if pmeta.mode() & 0o022 != 0 {
+            return Err(insecure_path_error(
+                parent,
+                &format!(
+                    "parent directory permissions {:04o} allow group/other writes",
+                    pmeta.mode() & 0o7777
+                ),
+                hint,
+            ));
+        }
+    }
+
+    let meta = file.metadata().map_err(|e| {
+        RuntreeError::new(
+            "CONFIG_READ_ERROR",
+            format!(
+                "Failed to stat system machine config {}: {e}",
+                path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+        .with_detail("path", path.to_string_lossy().into_owned().into())
+    })?;
     if !meta.file_type().is_file() {
         return Err(insecure_path_error(
             path,
@@ -234,7 +400,8 @@ fn load_system_layer(path: &Path, check_root_uid: bool) -> RuntreeResult<Option<
             hint,
         ));
     }
-    let content = fs::read_to_string(path).map_err(|e| {
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|e| {
         RuntreeError::new(
             "CONFIG_READ_ERROR",
             format!(
@@ -251,31 +418,17 @@ fn load_system_layer(path: &Path, check_root_uid: bool) -> RuntreeResult<Option<
 fn load_user_layer(
     path: &Path,
     warnings: &mut Vec<String>,
-) -> RuntreeResult<Option<MachineConfig>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            warnings.push(format!(
-                "Skipped user machine config at {} (permission denied: {e}); continuing with system/default settings.",
-                path.display()
-            ));
-            return Ok(None);
-        }
-        Err(e) => {
-            return Err(RuntreeError::new(
-                "CONFIG_READ_ERROR",
-                format!("Failed to stat user machine config {}: {e}", path.display()),
-                ExitCode::GeneralError,
-            )
-            .with_detail("path", path.to_string_lossy().into_owned().into()));
-        }
-    };
-
+) -> RuntreeResult<Option<ParsedMachineLayer>> {
     let euid = nix::unistd::geteuid().as_raw();
     let hint = "Ensure ~/.runtree is a private directory you own (not a symlink) and ~/.runtree/config.yaml is a regular file you own without hard links or group/other write permissions (e.g. `chmod 700 ~/.runtree && chmod 600 ~/.runtree/config.yaml`).";
 
-    if let Some(parent) = path.parent() {
+    let Some(mut file) = open_secure_machine_file(path, hint, "user", Some(warnings))? else {
+        return Ok(None);
+    };
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         let pmeta = match fs::symlink_metadata(parent) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -327,6 +480,14 @@ fn load_user_layer(
         }
     }
 
+    let meta = file.metadata().map_err(|e| {
+        RuntreeError::new(
+            "CONFIG_READ_ERROR",
+            format!("Failed to stat user machine config {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+        .with_detail("path", path.to_string_lossy().into_owned().into())
+    })?;
     if !meta.file_type().is_file() {
         return Err(insecure_path_error(
             path,
@@ -359,8 +520,9 @@ fn load_user_layer(
         ));
     }
 
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
+    let mut content = String::new();
+    match file.read_to_string(&mut content) {
+        Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             warnings.push(format!(
                 "Skipped user machine config at {} (permission denied: {e}); continuing with system/default settings.",
@@ -376,7 +538,7 @@ fn load_user_layer(
             )
             .with_detail("path", path.to_string_lossy().into_owned().into()));
         }
-    };
+    }
     parse_and_validate_machine_yaml(path, &content).map(Some)
 }
 
@@ -415,8 +577,14 @@ pub fn load_machine_config_from(
 
     let system_active = system_cfg.is_some();
     let user_active = user_cfg.is_some();
-    let sys = system_cfg.unwrap_or_default();
-    let usr = user_cfg.unwrap_or_default();
+    let (sys, sys_proxy_raw) = match system_cfg {
+        Some(layer) => (layer.config, layer.proxy_raw),
+        None => (MachineConfig::default(), None),
+    };
+    let (usr, usr_proxy_raw, usr_open_explicit_null) = match user_cfg {
+        Some(layer) => (layer.config, layer.proxy_raw, layer.open_explicit_null),
+        None => (MachineConfig::default(), None, false),
+    };
 
     // Machine-only fields: /etc wins over $HOME.
     let (confirm_mode, confirm_mode_source) = if let Some(mode) = sys.policy.confirm_mode {
@@ -448,9 +616,24 @@ pub fn load_machine_config_from(
         .and_then(|w| w.base_dir.clone())
         .or_else(|| usr.worktree.as_ref().and_then(|w| w.base_dir.clone()));
 
-    // User defaults: $HOME overrides /etc.
-    let open = merge_open_preferences(sys.open, usr.open);
-    let proxy = usr.proxy.or(sys.proxy);
+    // User defaults: $HOME overrides /etc (explicit `null` clears lower layer).
+    let open = if usr_open_explicit_null {
+        None
+    } else {
+        merge_open_preferences(sys.open, usr.open)
+    };
+    let proxy_raw = merge_proxy_raw(sys_proxy_raw, usr_proxy_raw);
+    let proxy = match proxy_raw.clone() {
+        Some(val) => Some(serde_json::from_value::<ProxyConfig>(val).map_err(|e| {
+            RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid merged proxy config: {}", sanitize_serde_error(&e)),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "proxy".into())
+        })?),
+        None => None,
+    };
 
     let sys_routing = sys.routing.unwrap_or_default();
     let usr_routing = usr.routing.unwrap_or_default();
@@ -480,6 +663,7 @@ pub fn load_machine_config_from(
         worktree_base_dir,
         open,
         proxy,
+        proxy_raw,
         routing,
         warnings,
     })
@@ -1013,5 +1197,153 @@ proxy:
             Some(wt_root.to_str().unwrap()),
         );
         assert_eq!(cli_rel, canon.join("../custom-wt"));
+    }
+
+    #[test]
+    fn system_parent_dir_symlinks_hardlinks_and_null_sections_are_handled() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Symlinked system parent dir -> INSECURE_PATH
+        let real_etc = dir.path().join("real-etc");
+        write_secure_file(
+            &real_etc.join("config.yaml"),
+            "policy: { confirmMode: deny-all }\n",
+        );
+        let sym_etc = dir.path().join("sym-etc");
+        std::os::unix::fs::symlink(&real_etc, &sym_etc).unwrap();
+        let err = load_machine_config_from(&sym_etc.join("config.yaml"), None, false).unwrap_err();
+        assert_eq!(err.code, "INSECURE_PATH");
+        assert!(err.hint.as_deref().unwrap_or("").contains("/etc/runtree"));
+
+        // 2. Group-writable system parent dir -> INSECURE_PATH
+        let gw_etc = dir.path().join("gw-etc/config.yaml");
+        write_secure_file(&gw_etc, "policy: { confirmMode: deny-all }\n");
+        fs::set_permissions(gw_etc.parent().unwrap(), fs::Permissions::from_mode(0o720)).unwrap();
+        let err = load_machine_config_from(&gw_etc, None, false).unwrap_err();
+        assert_eq!(err.code, "INSECURE_PATH");
+
+        // 3. Symlinked system file (ELOOP via O_NOFOLLOW) -> INSECURE_PATH
+        let sys_sym_dir = dir.path().join("sys-sym-dir");
+        fs::create_dir_all(&sys_sym_dir).unwrap();
+        fs::set_permissions(&sys_sym_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sys_sym = sys_sym_dir.join("config.yaml");
+        std::os::unix::fs::symlink(real_etc.join("config.yaml"), &sys_sym).unwrap();
+        let err = load_machine_config_from(&sys_sym, None, false).unwrap_err();
+        assert_eq!(err.code, "INSECURE_PATH");
+
+        // 4. Hard-linked system file (nlink > 1 via fstat) -> INSECURE_PATH
+        let sys_hl = dir.path().join("sys-hl/config.yaml");
+        write_secure_file(&sys_hl, "limits: { maxActiveRuns: 2 }\n");
+        fs::hard_link(&sys_hl, dir.path().join("sys-hl-extra")).unwrap();
+        let err = load_machine_config_from(&sys_hl, None, false).unwrap_err();
+        assert_eq!(err.code, "INSECURE_PATH");
+
+        // 5. Explicit `policy: null`, `limits: null`, `runtime: null` parse cleanly to defaults.
+        let null_file = dir.path().join("nulls/config.yaml");
+        write_secure_file(&null_file, "policy: null\nlimits: null\nruntime: null\n");
+        let eff = load_machine_config_from(&null_file, None, false).unwrap();
+        assert!(eff.system_active);
+        assert_eq!(eff.confirm_mode, ConfirmMode::AllowYes);
+        assert_eq!(eff.max_active_runs, None);
+        assert!(eff.allow_external_reuse);
+
+        // 6. Validation errors include file path prefix and both `file` and `path` details.
+        let bad_file = dir.path().join("bad/config.yaml");
+        write_secure_file(&bad_file, "limits:\n  maxActiveRuns: 0\n");
+        let err = load_machine_config_from(&bad_file, None, false).unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains(&bad_file.display().to_string()));
+        let details = err.details.unwrap();
+        assert_eq!(details["file"], bad_file.to_string_lossy().as_ref());
+        assert_eq!(details["path"], bad_file.to_string_lossy().as_ref());
+    }
+
+    #[test]
+    fn case_insensitive_open_merge_partial_proxy_override_and_explicit_null_clears() {
+        let dir = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let sys = dir.path().join("etc/runtree/config.yaml");
+        let usr = dir.path().join("home/.runtree/config.yaml");
+
+        write_secure_file(
+            &sys,
+            r#"
+open:
+  schemes:
+    HTTPS: MachineBrowser
+  apps:
+    Viewer: MachineViewer
+proxy:
+  url: http://corp:8080
+  caCert: /etc/corp.pem
+  noProxy: .corp
+"#,
+        );
+        write_secure_file(
+            &usr,
+            r#"
+open:
+  schemes:
+    https: none
+  apps:
+    viewer: UserViewer
+proxy:
+  enabled: true
+"#,
+        );
+
+        let eff = load_machine_config_from(&sys, Some(&usr), false).unwrap();
+        let open = eff.open.as_ref().unwrap();
+        assert_eq!(open.schemes.len(), 1);
+        assert_eq!(open.schemes.get("https").map(String::as_str), Some("none"));
+        assert!(!open.schemes.contains_key("HTTPS"));
+        assert_eq!(open.apps.len(), 1);
+        assert_eq!(
+            open.apps.get("viewer").map(String::as_str),
+            Some("UserViewer")
+        );
+
+        let proxy = eff.proxy.as_ref().unwrap();
+        assert!(proxy.enabled);
+        assert_eq!(proxy.url, "http://corp:8080");
+        assert_eq!(proxy.ca_cert.as_deref(), Some("/etc/corp.pem"));
+        assert_eq!(proxy.no_proxy, ".corp");
+
+        // Personal partial proxy override preserves `/etc` + `$HOME` fields; explicit `null` clears.
+        fs::write(
+            repo.path().join("runtree.yaml"),
+            "version: 1\nproject: merge-proxy\nservices:\n  api:\n    environments:\n      local:\n        command: ./api\n",
+        )
+        .unwrap();
+        crate::paths::with_test_home(home.path(), || {
+            with_test_machine_config(&sys, Some(&usr), false, || {
+                let personal = crate::paths::personal_config_path(repo.path()).unwrap();
+                fs::create_dir_all(personal.parent().unwrap()).unwrap();
+                fs::write(
+                    &personal,
+                    "configMode: merge\nproxy:\n  noProxy: .corp,.local\nopen:\n  schemes:\n    HTTPS: PersonalBrowser\n",
+                )
+                .unwrap();
+                let loaded = crate::config::load_config(repo.path(), repo.path(), None).unwrap();
+                let p = loaded.config.proxy.as_ref().unwrap();
+                assert!(p.enabled);
+                assert_eq!(p.url, "http://corp:8080");
+                assert_eq!(p.ca_cert.as_deref(), Some("/etc/corp.pem"));
+                assert_eq!(p.no_proxy, ".corp,.local");
+                let o = loaded.config.open.as_ref().unwrap();
+                assert_eq!(o.schemes.len(), 1);
+                assert_eq!(
+                    o.schemes.get("HTTPS").map(String::as_str),
+                    Some("PersonalBrowser")
+                );
+
+                // Explicit `proxy: null` and `open: null` in personal config clear machine defaults.
+                fs::write(&personal, "configMode: merge\nproxy: null\nopen: null\n").unwrap();
+                let cleared = crate::config::load_config(repo.path(), repo.path(), None).unwrap();
+                assert!(cleared.config.proxy.is_none());
+                assert!(cleared.config.open.is_none());
+            });
+        });
     }
 }

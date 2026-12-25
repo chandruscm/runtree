@@ -1268,7 +1268,9 @@ services:
 "#,
     )
     .unwrap();
-    let loaded = config::load_config(&repo, &repo, None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded =
+        paths::with_test_home(home.path(), || config::load_config(&repo, &repo, None)).unwrap();
     let wt = WorktreeInfo {
         path: repo.to_string_lossy().into_owned(),
         head: "abc".into(),
@@ -1396,7 +1398,8 @@ services:
 "#,
     )
     .unwrap();
-    let loaded_escape = config::load_config(&repo, &repo, None).unwrap();
+    let loaded_escape =
+        paths::with_test_home(home.path(), || config::load_config(&repo, &repo, None)).unwrap();
     let err = resolver::resolve_deployment(
         &loaded_escape.config,
         &wt,

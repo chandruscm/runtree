@@ -37,6 +37,7 @@ static HARDCODED_HOST_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct LoadedConfig {
     pub config: RuntreeConfig,
     pub machine: EffectiveMachineConfig,
+    pub machine_default_routing_tld: bool,
     personal_presets: Vec<String>,
     pub config_path: PathBuf,
     pub selection: ConfigSelection,
@@ -47,16 +48,34 @@ pub struct LoadedConfig {
 impl LoadedConfig {
     /// Generated repository guides and drift checks must agree across machines.
     pub fn agent_config(&self) -> std::borrow::Cow<'_, RuntreeConfig> {
-        let mut config = std::borrow::Cow::Borrowed(&self.config);
-        for name in &self.personal_presets {
-            config.to_mut().presets.remove(name);
+        let needs_edit = !self.personal_presets.is_empty()
+            || self.machine_default_routing_tld
+            || self.config.open.is_some()
+            || self.config.proxy.is_some();
+        if !needs_edit {
+            return std::borrow::Cow::Borrowed(&self.config);
         }
-        config
+        let mut config = self.config.clone();
+        for name in &self.personal_presets {
+            config.presets.remove(name);
+        }
+        if self.machine_default_routing_tld {
+            config.routing.tld = "localhost".to_string();
+        }
+        config.open = None;
+        config.proxy = None;
+        std::borrow::Cow::Owned(config)
     }
 
     /// Contributing configuration layers in merge order (lowest to highest precedence).
     pub fn layer_paths(&self) -> Vec<String> {
-        let mut paths = vec![self.config_path.display().to_string()];
+        let mut paths: Vec<String> = self
+            .machine
+            .active_paths()
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        paths.push(self.config_path.display().to_string());
         if self.selection.merged() {
             paths.push(self.selection.paths.personal.display().to_string());
         }
@@ -477,26 +496,7 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
     let mut seen_paths = BTreeSet::new();
 
     if let Some(obj) = committed.as_object() {
-        // 1. Personal intercepting proxy settings committed to repo
-        if let Some(proxy_obj) = obj.get("proxy").and_then(Value::as_object) {
-            let enabled = proxy_obj
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let has_ca = proxy_obj
-                .get("caCert")
-                .and_then(Value::as_str)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if enabled || has_ca {
-                warnings.push(
-                    "Committed runtree.yaml sets personal `proxy` settings — move `proxy:` to your personal config (`runtree inspect config --paths`) so teammates without an intercepting proxy aren't affected."
-                        .to_string(),
-                );
-            }
-        }
-
-        // 2. Non-default `routing.tld` (e.g. `test` for macOS Proxyman; skip in `routing.mode: direct`)
+        // 1. Non-default `routing.tld` (e.g. `test` for macOS Proxyman; skip in `routing.mode: direct`)
         let routing_obj = obj.get("routing").and_then(Value::as_object);
         let is_direct_mode = routing_obj
             .and_then(|r| r.get("mode"))
@@ -511,21 +511,13 @@ pub fn lint_committed_config_portability(committed: &Value) -> Vec<String> {
             let trimmed = tld.trim().to_ascii_lowercase();
             if !trimmed.is_empty() && trimmed != "localhost" {
                 warnings.push(format!(
-                        "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in your personal config (`runtree inspect config --paths`)."
-                    ));
+                    "Committed runtree.yaml sets `routing.tld: \"{trimmed}\"` — keep `tld: localhost` in committed config so teammates on macOS/Linux/WSL2 need zero DNS setup, and set custom TLDs in `~/.runtree/config.yaml` or your personal config (`runtree inspect config --paths`)."
+                ));
             }
-        }
-
-        // 3. Personal `open:` overrides committed to repo
-        if obj.get("open").and_then(Value::as_object).is_some() {
-            warnings.push(
-                "Committed runtree.yaml contains personal `open:` client overrides — prefer placing `open:` in your personal config (`runtree inspect config --paths`) so every developer keeps their own preferred apps."
-                    .to_string(),
-            );
         }
     }
 
-    // 4. Hardcoded user/OS paths anywhere in committed config
+    // 2. Hardcoded user/OS paths anywhere in committed config
     scan_value_for_host_paths(committed, "", &mut seen_paths, &mut warnings);
     warnings
 }
@@ -537,6 +529,9 @@ struct Layers {
     sources: Vec<Source>,
     grants: Vec<String>,
     warnings: Vec<String>,
+    clear_open: bool,
+    clear_proxy: bool,
+    personal_proxy_raw: Option<Value>,
 }
 
 impl Layers {
@@ -626,22 +621,38 @@ impl Layers {
         }
         let personal_out_of_tree = personal_roots
             .is_some_and(|roots| crate::paths::check_outside_checkouts(path, roots).is_ok());
-        if let Some(open) = raw.get_mut("open").and_then(Value::as_object_mut)
-            && let Some(value) = open.remove("trustedSchemes")
-        {
-            if personal_out_of_tree {
-                self.grants = serde_json::from_value(value).map_err(|_| {
-                    RuntreeError::new(
-                        "CONFIG_INVALID",
-                        "Expected a list in open.trustedSchemes",
-                        ExitCode::InvalidArgs,
-                    )
-                })?;
-            } else {
-                self.warnings.push(format!(
-                    "Ignored open.trustedSchemes in {}. Only out-of-tree personal or machine preferences can authorize URI schemes.",
-                    path.display()
-                ));
+        if is_personal {
+            if let Some(proxy_val) = raw.get("proxy") {
+                if proxy_val.is_null() {
+                    self.clear_proxy = true;
+                    self.personal_proxy_raw = None;
+                } else if proxy_val.is_object() {
+                    self.personal_proxy_raw = Some(proxy_val.clone());
+                }
+            }
+            if !personal_out_of_tree {
+                if let Some(obj) = raw.as_object_mut()
+                    && obj.remove("open").is_some()
+                {
+                    self.warnings.push(format!(
+                        "Ignored `open` settings in {}. Only out-of-tree personal or machine config can authorize URI schemes or link launchers.",
+                        path.display()
+                    ));
+                }
+            } else if let Some(open_val) = raw.get_mut("open") {
+                if open_val.is_null() {
+                    self.clear_open = true;
+                } else if let Some(open) = open_val.as_object_mut()
+                    && let Some(value) = open.remove("trustedSchemes")
+                {
+                    self.grants = serde_json::from_value(value).map_err(|_| {
+                        RuntreeError::new(
+                            "CONFIG_INVALID",
+                            "Expected a list in open.trustedSchemes",
+                            ExitCode::InvalidArgs,
+                        )
+                    })?;
+                }
             }
         }
         self.sources.push(source);
@@ -652,38 +663,41 @@ impl Layers {
 fn apply_machine_routing_defaults(
     raw: &mut Value,
     defaults: &runtree_protocol::MachineRoutingDefaults,
-) {
+) -> bool {
     let has_any = defaults.tld.is_some()
         || defaults.port.is_some()
         || defaults.bind.is_some()
         || (defaults.cert.is_some() && defaults.key.is_some());
     if !has_any {
-        return;
+        return false;
     }
     let Some(root) = raw.as_object_mut() else {
-        return;
+        return false;
     };
     if let Some(existing) = root.get("routing") {
         let Some(routing_obj) = existing.as_object() else {
-            return;
+            return false;
         };
-        if routing_obj
-            .get("mode")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.eq_ignore_ascii_case("direct"))
+        if routing_obj.get("enabled").and_then(Value::as_bool) == Some(false)
+            || routing_obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("direct"))
         {
-            return;
+            return false;
         }
     } else {
         root.insert("routing".into(), serde_json::json!({}));
     }
     let Some(routing) = root.get_mut("routing").and_then(Value::as_object_mut) else {
-        return;
+        return false;
     };
+    let mut applied_tld = false;
     if !routing.contains_key("tld")
         && let Some(ref tld) = defaults.tld
     {
         routing.insert("tld".into(), Value::String(tld.clone()));
+        applied_tld = true;
     }
     if !routing.contains_key("port")
         && let Some(port) = defaults.port
@@ -702,6 +716,7 @@ fn apply_machine_routing_defaults(
         routing.insert("cert".into(), Value::String(cert.clone()));
         routing.insert("key".into(), Value::String(key.clone()));
     }
+    applied_tld
 }
 
 /// Select sources before validating application settings. In particular an
@@ -745,9 +760,12 @@ fn load_selected(
         sources,
         grants,
         warnings: mut user_config_warnings,
+        clear_open,
+        clear_proxy,
+        personal_proxy_raw,
     } = layers;
     user_config_warnings.extend(machine.warnings.clone());
-    apply_machine_routing_defaults(&mut raw, &machine.routing);
+    let machine_default_routing_tld = apply_machine_routing_defaults(&mut raw, &machine.routing);
 
     let mut config = RuntreeConfig::deserialize(&raw).map_err(|_| {
         if let Err(error) = diagnostics::check(&raw, &sources, true, true) {
@@ -761,14 +779,31 @@ fn load_selected(
         .with_hint("Run `runtree docs --schema` or `runtree docs` to inspect the valid configuration format.")
     })?;
 
-    if !grants.is_empty() {
-        config
-            .open
-            .get_or_insert_with(Default::default)
-            .trusted_schemes = grants;
+    if clear_open {
+        config.open = None;
+    } else {
+        if !grants.is_empty() {
+            config
+                .open
+                .get_or_insert_with(Default::default)
+                .trusted_schemes = grants;
+        }
+        config.open = machine::merge_open_preferences(machine.open.clone(), config.open.take());
     }
-    config.open = machine::merge_open_preferences(machine.open.clone(), config.open.take());
-    if config.proxy.is_none() {
+    if clear_proxy {
+        config.proxy = None;
+    } else if let Some(merged_val) =
+        machine::merge_proxy_raw(machine.proxy_raw.clone(), personal_proxy_raw)
+    {
+        config.proxy = Some(serde_json::from_value(merged_val).map_err(|e| {
+            RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid merged proxy configuration: {e}"),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "proxy".into())
+        })?);
+    } else if config.proxy.is_none() {
         config.proxy = machine.proxy.clone();
     }
     config
@@ -861,6 +896,7 @@ fn load_selected(
     Ok(LoadedConfig {
         config,
         machine,
+        machine_default_routing_tld,
         personal_presets,
         config_path,
         selection,
@@ -1334,24 +1370,28 @@ services:
 presets: {full: {app: final, db: test}}
 "#;
         fs::write(&path, yaml).unwrap();
-        let load = || load_config(dir.path(), dir.path(), None);
-        let loaded = load().unwrap();
-        let envs = &loaded.config.services["app"].environments;
-        assert_eq!(envs["test"].command, "run");
-        assert_eq!(envs["final"].command, "final");
-        assert!(envs["final"].confirm);
-        assert_eq!(envs["final"].env["TARGET"], "testing");
-        assert!(!envs["final"].env.contains_key("BASE"));
-        assert_eq!(envs["base"].env["BASE"], "old");
-        fs::write(&path, yaml.replace(", db: test", "")).unwrap();
-        assert_eq!(load().unwrap_err().code, "INCOMPLETE_PRESET");
-        fs::write(&path, yaml.replace("*test", "invalid")).unwrap();
-        assert_eq!(load().unwrap_err().code, "CONFIG_PARSE_ERROR");
+        let home = tempfile::tempdir().unwrap();
+        crate::paths::with_test_home(home.path(), || {
+            let load = || load_config(dir.path(), dir.path(), None);
+            let loaded = load().unwrap();
+            let envs = &loaded.config.services["app"].environments;
+            assert_eq!(envs["test"].command, "run");
+            assert_eq!(envs["final"].command, "final");
+            assert!(envs["final"].confirm);
+            assert_eq!(envs["final"].env["TARGET"], "testing");
+            assert!(!envs["final"].env.contains_key("BASE"));
+            assert_eq!(envs["base"].env["BASE"], "old");
+            fs::write(&path, yaml.replace(", db: test", "")).unwrap();
+            assert_eq!(load().unwrap_err().code, "INCOMPLETE_PRESET");
+            fs::write(&path, yaml.replace("*test", "invalid")).unwrap();
+            assert_eq!(load().unwrap_err().code, "CONFIG_PARSE_ERROR");
+        });
     }
 
     #[test]
     fn incompatible_committed_preset_fails_with_incompatible_preset() {
         let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
         let path = dir.path().join("runtree.yaml");
         fs::write(
             &path,
@@ -1373,7 +1413,9 @@ presets:
 "#,
         )
         .unwrap();
-        let err = load_config(dir.path(), dir.path(), None).unwrap_err();
+        let err = crate::paths::with_test_home(home.path(), || {
+            load_config(dir.path(), dir.path(), None).unwrap_err()
+        });
         assert_eq!(err.code, "INCOMPATIBLE_PRESET");
         assert_eq!(err.details.as_ref().unwrap()["preset"], "bad");
         assert!(err.hint.unwrap_or_default().contains("db=staging"));
@@ -1382,6 +1424,7 @@ presets:
     #[test]
     fn effective_config_view_redacts_nested_env_json_exports_and_fallback_literals() {
         let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("runtree.yaml"),
             r#"
@@ -1414,7 +1457,9 @@ services:
 "#,
         )
         .unwrap();
-        let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+        let loaded = crate::paths::with_test_home(home.path(), || {
+            load_config(dir.path(), dir.path(), None).unwrap()
+        });
         let view = loaded.effective_config_view(None, None).unwrap();
         let dumped = serde_json::to_string(&view).unwrap();
         for canary in [
@@ -1559,7 +1604,10 @@ services:
 "#,
         )
         .unwrap();
-        let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let loaded = crate::paths::with_test_home(home.path(), || {
+            load_config(dir.path(), dir.path(), None).unwrap()
+        });
         let view = loaded.effective_config_view(None, None).unwrap();
         let env = &view["services"]["web"]["environments"]["local"]["env"];
         assert_eq!(env["APP_KEY"], runtree_protocol::REDACTED);
@@ -1595,7 +1643,9 @@ services:
 "#,
         )
         .unwrap();
-        let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+        let loaded = crate::paths::with_test_home(home.path(), || {
+            load_config(dir.path(), dir.path(), None).unwrap()
+        });
         let env = &loaded.config.services["api"].environments["local"].env;
         assert_eq!(env.get("APP_MODE").map(String::as_str), Some("local"));
         assert_eq!(env.get("LOG_LEVEL").map(String::as_str), Some("debug"));
@@ -1631,6 +1681,73 @@ services:
                     .map(String::as_str),
                 Some("trace")
             );
+        });
+    }
+
+    #[test]
+    fn agent_config_strips_machine_routing_tld_open_and_proxy_and_respects_disabled_routing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let machine_dir = tempfile::tempdir().unwrap();
+        let sys = machine_dir.path().join("etc/runtree/config.yaml");
+        let usr_dir = machine_dir.path().join("home/.runtree");
+        let usr = usr_dir.join("config.yaml");
+        fs::create_dir_all(&usr_dir).unwrap();
+        fs::set_permissions(&usr_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            &usr,
+            r#"
+routing:
+  tld: dev.internal
+  port: 1499
+open:
+  trustedSchemes: [custom-editor]
+  schemes:
+    https: CustomBrowser
+proxy:
+  enabled: true
+  url: http://127.0.0.1:9090
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&usr, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let repo_file = dir.path().join("runtree.yaml");
+        fs::write(
+            &repo_file,
+            "version: 1\nproject: agent-iso\nservices:\n  api:\n    environments:\n      local:\n        command: ./api\n        route: true\n",
+        )
+        .unwrap();
+
+        crate::paths::with_test_home(home.path(), || {
+            machine::with_test_machine_config(&sys, Some(&usr), false, || {
+                let loaded = load_config(dir.path(), dir.path(), None).unwrap();
+                assert_eq!(loaded.config.routing.tld, "dev.internal");
+                assert!(loaded.machine_default_routing_tld);
+                assert!(loaded.config.open.is_some());
+                assert!(loaded.config.proxy.is_some());
+                assert_eq!(loaded.layer_paths().len(), 2);
+                assert_eq!(loaded.layer_paths()[0], usr.display().to_string());
+
+                let agent = loaded.agent_config();
+                assert_eq!(agent.routing.tld, "localhost");
+                assert!(agent.open.is_none());
+                assert!(agent.proxy.is_none());
+
+                // When repo sets `routing.enabled: false`, machine routing defaults do not apply.
+                fs::write(
+                    &repo_file,
+                    "version: 1\nproject: agent-iso\nrouting:\n  enabled: false\nservices:\n  api:\n    environments:\n      local:\n        command: ./api\n",
+                )
+                .unwrap();
+                let disabled = load_config(dir.path(), dir.path(), None).unwrap();
+                assert!(!disabled.config.routing.enabled);
+                assert_eq!(disabled.config.routing.tld, "localhost");
+                assert_eq!(disabled.config.routing.port, None);
+                assert!(!disabled.machine_default_routing_tld);
+            });
         });
     }
 }

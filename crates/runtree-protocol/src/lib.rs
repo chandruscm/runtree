@@ -1109,9 +1109,18 @@ mod tests {
         assert!(!valid_public_url_template("https://{unknown}.example.test"));
         assert!(!valid_public_url_template("https://user:pass@example.test"));
         assert!(!valid_public_url_template("ftp://example.test"));
+        assert!(!valid_public_url_template("https://example.test/foo bar"));
+        assert!(!valid_public_url_template("https://example.test\n"));
+        assert!(!valid_public_url_template("https://example.test/{host}"));
+        assert!(!valid_public_url_template("https://{port}"));
+        assert!(!valid_public_url_template("https://127.{port}"));
 
         assert!(is_valid_public_domain("preview.acme.dev"));
         assert!(is_valid_public_domain("example.test"));
+        assert!(!is_valid_public_domain(" preview.acme.dev"));
+        assert!(!is_valid_public_domain("preview.acme.dev "));
+        assert!(!is_valid_public_domain("localhost"));
+        assert!(!is_valid_public_domain("127.1"));
         assert!(!is_valid_public_domain("*.preview.acme.dev"));
         assert!(!is_valid_public_domain("https://preview.acme.dev"));
         assert!(!is_valid_public_domain("preview.acme.dev:443"));
@@ -1123,13 +1132,25 @@ mod tests {
             "policy": { "confirmMode": "tty-only" },
             "limits": { "maxActiveRuns": 4, "idleTimeout": "2h" },
             "runtime": { "allowExternalReuse": false },
-            "open": { "trustedSchemes": ["my-editor"], "schemes": { "https": "none" } },
-            "proxy": { "enabled": false, "url": "http://127.0.0.1:9090" },
+            "open": { "trustedSchemes": ["my-editor"], "schemes": { "https": "none" }, "apps": { "Viewer": "AltViewer" } },
+            "proxy": { "enabled": false, "url": "http://127.0.0.1:9090", "caCert": "/etc/ca.pem", "noProxy": ".corp" },
             "routing": { "tld": "localhost", "port": 1356, "bind": "127.0.0.1" },
-            "worktree": { "baseDir": "~/worktrees" }
+            "worktree": { "baseDir": "~/worktrees/{repo}" }
         }))
         .unwrap();
         valid_machine.validate().unwrap();
+
+        // Explicit nulls for policy/limits/runtime deserialize to defaults cleanly.
+        let null_sections: MachineConfig = serde_json::from_value(serde_json::json!({
+            "policy": null,
+            "limits": null,
+            "runtime": null
+        }))
+        .unwrap();
+        null_sections.validate().unwrap();
+        assert_eq!(null_sections.policy.confirm_mode, None);
+        assert_eq!(null_sections.limits.max_active_runs, None);
+        assert_eq!(null_sections.runtime.allow_external_reuse, None);
 
         for bad_machine in [
             serde_json::json!({ "limits": { "maxActiveRuns": 0 } }),
@@ -1139,13 +1160,30 @@ mod tests {
             serde_json::json!({ "routing": { "bind": "not-an-ip" } }),
             serde_json::json!({ "routing": { "cert": "/tmp/a.pem" } }),
             serde_json::json!({ "open": { "trustedSchemes": ["javascript"] } }),
+            serde_json::json!({ "open": { "schemes": { "https:": "none" } } }),
+            serde_json::json!({ "open": { "schemes": { "https": "  " } } }),
+            serde_json::json!({ "open": { "apps": { "": "Viewer" } } }),
+            serde_json::json!({ "open": { "apps": { "Viewer": "\n" } } }),
+            serde_json::json!({ "proxy": { "url": "ftp://127.0.0.1:9090" } }),
+            serde_json::json!({ "proxy": { "url": "http://127.0.0.1:9090 bad" } }),
+            serde_json::json!({ "proxy": { "caCert": "   " } }),
+            serde_json::json!({ "proxy": { "noProxy": "localhost\n127.0.0.1" } }),
             serde_json::json!({ "worktree": { "baseDir": "   " } }),
+            serde_json::json!({ "worktree": { "baseDir": "~alice/worktrees" } }),
+            serde_json::json!({ "worktree": { "baseDir": "~/worktrees/{unknown}" } }),
         ] {
-            let cfg: MachineConfig = serde_json::from_value(bad_machine).unwrap();
-            assert!(cfg.validate().is_err(), "expected machine validation error");
+            let cfg: MachineConfig = serde_json::from_value(bad_machine.clone()).unwrap();
+            assert!(
+                cfg.validate().is_err(),
+                "expected machine validation error for {bad_machine}"
+            );
         }
 
         let machine_schema = build_machine_json_schema();
+        assert_eq!(
+            machine_schema["$defs"]["MachineLimitsConfig"]["properties"]["maxActiveRuns"]["minimum"],
+            1
+        );
         assert!(machine_schema["properties"]["policy"].is_object());
         assert!(machine_schema["properties"]["limits"].is_object());
         assert!(machine_schema["properties"]["runtime"].is_object());

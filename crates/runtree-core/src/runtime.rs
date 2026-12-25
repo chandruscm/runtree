@@ -91,13 +91,31 @@ where
     let is_remote_ssh = non_empty_env(&get_env, "SSH_CONNECTION").is_some()
         || non_empty_env(&get_env, "SSH_TTY").is_some();
 
-    let public_url = non_empty_env(&get_env, "RUNTREE_PUBLIC_URL")
-        .or_else(|| cfg_public_url.map(str::to_string))
-        .map(|u| trim_trailing_slash(&u))
+    let raw_env_public_domain = non_empty_env(&get_env, "RUNTREE_PUBLIC_DOMAIN");
+    let raw_env_public_url = non_empty_env(&get_env, "RUNTREE_PUBLIC_URL");
+    let env_public_domain = raw_env_public_domain
+        .as_deref()
+        .and_then(normalize_public_domain);
+    let env_public_url = raw_env_public_url
+        .as_deref()
+        .map(trim_trailing_slash)
         .filter(|u| valid_public_url_template(u));
-    let public_domain = non_empty_env(&get_env, "RUNTREE_PUBLIC_DOMAIN")
-        .or_else(|| cfg_public_domain.map(str::to_string))
-        .and_then(|d| normalize_public_domain(&d));
+
+    // Precedence: RUNTREE_PUBLIC_DOMAIN > RUNTREE_PUBLIC_URL > routing.publicDomain > routing.publicUrl.
+    let public_url = if raw_env_public_url.is_some() {
+        env_public_url.clone()
+    } else {
+        cfg_public_url
+            .map(trim_trailing_slash)
+            .filter(|u| valid_public_url_template(u))
+    };
+    let public_domain = if raw_env_public_domain.is_some() {
+        env_public_domain
+    } else if env_public_url.is_some() {
+        None
+    } else {
+        cfg_public_domain.and_then(normalize_public_domain)
+    };
     let public_scheme = non_empty_env(&get_env, "RUNTREE_PUBLIC_SCHEME")
         .and_then(|s| parse_public_scheme(&s))
         .unwrap_or_else(default_public_scheme);
@@ -245,5 +263,37 @@ mod tests {
             None,
         );
         assert_eq!(invalid.public_domain, None);
+
+        // Explicit `RUNTREE_PUBLIC_URL` env overrides YAML `routing.publicDomain`.
+        let env_url_only = |k: &str| match k {
+            "RUNTREE_PUBLIC_URL" => Some("https://override.example.test/".into()),
+            _ => None,
+        };
+        let url_wins = detect_runtime_environment_from(
+            env_url_only,
+            true,
+            Some("https://cfg.example.test"),
+            Some("preview.example.test"),
+            None,
+        );
+        assert_eq!(url_wins.public_domain, None);
+        assert_eq!(
+            url_wins.public_url.as_deref(),
+            Some("https://override.example.test")
+        );
+
+        // Explicit `RUNTREE_PUBLIC_DOMAIN` beats `RUNTREE_PUBLIC_URL` while preserving `public_url` for direct fallback.
+        let both_env = |k: &str| match k {
+            "RUNTREE_PUBLIC_DOMAIN" => Some("wild.example.test".into()),
+            "RUNTREE_PUBLIC_URL" => Some("https://{port}.direct.example.test".into()),
+            _ => None,
+        };
+        let dom_wins =
+            detect_runtime_environment_from(both_env, true, None, Some("cfg.example.test"), None);
+        assert_eq!(dom_wins.public_domain.as_deref(), Some("wild.example.test"));
+        assert_eq!(
+            dom_wins.public_url.as_deref(),
+            Some("https://{port}.direct.example.test")
+        );
     }
 }

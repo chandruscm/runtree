@@ -78,11 +78,14 @@ defaultPreset: local
         fs::canonicalize(dir.path()).unwrap().to_string_lossy()
     );
 
-    let loaded = config::load_config(
-        std::path::Path::new(&ctx.current_worktree_path),
-        std::path::Path::new(&ctx.repo_root),
-        None,
-    )
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(
+            std::path::Path::new(&ctx.current_worktree_path),
+            std::path::Path::new(&ctx.repo_root),
+            None,
+        )
+    })
     .unwrap();
     let dep = resolver::resolve_deployment(
         &loaded.config,
@@ -155,7 +158,11 @@ defaultPreset: local
         )
         .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "deadbeef".into(),
@@ -315,7 +322,11 @@ defaultPreset: local
     assert_eq!(ctx.repo_name, "HeyLio");
     assert_eq!(ctx.repo_root, fake_main.to_string_lossy());
 
-    let loaded = config::load_config(&wt_dir, std::path::Path::new(&ctx.repo_root), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(&wt_dir, std::path::Path::new(&ctx.repo_root), None)
+    })
+    .unwrap();
     let dep = resolver::resolve_deployment(
         &loaded.config,
         &ctx.current_worktree,

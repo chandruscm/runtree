@@ -72,20 +72,24 @@ pub fn valid_endpoint(raw: &str) -> bool {
 }
 
 /// Validates a bare DNS wildcard preview domain suffix (e.g. `"preview.example.test"`).
-/// Rejects schemes, ports, wildcards (`*`), whitespace, paths, IP literals, and domains longer
-/// than 180 characters (ensuring `<63-char-label>.<domain>` always fits within 253 bytes).
+/// Rejects schemes, ports, wildcards (`*`), whitespace, paths, single-label or all-numeric TLDs,
+/// IP literals, and domains longer than 180 characters (ensuring `<63-char-label>.<domain>` always
+/// fits within 253 bytes).
 pub fn is_valid_public_domain(domain: &str) -> bool {
-    let trimmed = domain.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 180
-        || trimmed.starts_with('.')
-        || trimmed.ends_with('.')
-        || trimmed.contains("..")
-        || trimmed.parse::<std::net::IpAddr>().is_ok()
+    if domain.trim() != domain
+        || domain.is_empty()
+        || domain.len() > 180
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+        || domain.parse::<std::net::IpAddr>().is_ok()
     {
         return false;
     }
-    trimmed.split('.').all(|label| {
+    let mut last_label = "";
+    let labels_ok = domain.split('.').all(|label| {
+        last_label = label;
         !label.is_empty()
             && label.len() <= 63
             && label
@@ -99,17 +103,41 @@ pub fn is_valid_public_domain(domain: &str) -> bool {
             && label
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    });
+    labels_ok && last_label.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 /// Validates a `routing.publicUrl` / `RUNTREE_PUBLIC_URL` template.
 /// Allows plain HTTP(S) origins without credentials, query, or fragment, or parameterized `{port}`
 /// and/or `{host}` templates (e.g. `"https://{port}-sbx.example.test"` or `"https://{host}.preview.example.test"`).
 pub fn valid_public_url_template(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
     let trimmed = raw.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return false;
     }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let (authority, path_rest) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if path_rest.contains("{host}") {
+        return false;
+    }
+    let host_part = if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split_once(':').map_or(authority, |(h, _)| h)
+    };
+    let port_in_host = host_part.contains("{port}");
     let check_sub = |sample_port: &str, sample_host: &str| {
         let substituted = trimmed
             .replace("{port}", sample_port)
@@ -118,8 +146,13 @@ pub fn valid_public_url_template(raw: &str) -> bool {
             return false;
         }
         url::Url::parse(&substituted).is_ok_and(|u| {
+            let host_ok = match u.host() {
+                None => false,
+                Some(url::Host::Ipv4(_)) if port_in_host => false,
+                Some(_) => true,
+            };
             matches!(u.scheme(), "http" | "https")
-                && u.host().is_some()
+                && host_ok
                 && u.username().is_empty()
                 && u.password().is_none()
                 && u.query().is_none()

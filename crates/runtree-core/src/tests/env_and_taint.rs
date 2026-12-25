@@ -1291,7 +1291,11 @@ services:
     )
     .unwrap();
 
-    let loaded = config::load_config(dir.path(), dir.path(), None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded = paths::with_test_home(home.path(), || {
+        config::load_config(dir.path(), dir.path(), None)
+    })
+    .unwrap();
     let wt = WorktreeInfo {
         path: dir.path().to_string_lossy().to_string(),
         head: "deadbeef".into(),
@@ -1810,7 +1814,9 @@ tasks:
     assert_eq!(pin_val, serde_json::json!(runtree_protocol::REDACTED));
 
     // 9. `inspect config` redacts numeric literals under `secrets:`.
-    let loaded = config::load_config(root, root, None).unwrap();
+    let home = TempDir::new().unwrap();
+    let loaded =
+        paths::with_test_home(home.path(), || config::load_config(root, root, None)).unwrap();
     let view = loaded
         .effective_config_view(Some("api"), Some("local"))
         .unwrap();

@@ -2089,7 +2089,7 @@ pub fn create_worktree(
     from_ref: Option<&str>,
     base_dir_override: Option<&str>,
 ) -> RuntreeResult<CreatedWorktree> {
-    let machine_base_dir = if base_dir_override.is_none() {
+    let machine_base_dir = if base_dir_override.map(str::trim).is_none_or(str::is_empty) {
         crate::config::load_machine_config()?.worktree_base_dir
     } else {
         None

@@ -92,19 +92,11 @@ impl RuntreeConfig {
             ));
         }
         contexts::validate(self)?;
-        if self.open.as_ref().is_some_and(|p| {
-            p.trusted_schemes
-                .iter()
-                .any(|s| !is_trustable_uri_scheme(s))
-        }) {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                "open.trustedSchemes contains an invalid or prohibited URI scheme",
-                ExitCode::InvalidArgs,
-            )
-            .with_hint(
-                "Use bare native scheme names such as `my-editor` in your personal preferences.",
-            ));
+        if let Some(ref open) = self.open {
+            validate_open_preferences(open)?;
+        }
+        if let Some(ref proxy) = self.proxy {
+            validate_proxy_config(proxy)?;
         }
         if self.project.trim().is_empty()
             || self.project.len() > 64
@@ -1538,6 +1530,112 @@ fn validate_route_config(
     Ok(())
 }
 
+fn is_valid_uri_scheme_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+}
+
+fn validate_open_preferences(open: &OpenPreferencesConfig) -> RuntreeResult<()> {
+    if open
+        .trusted_schemes
+        .iter()
+        .any(|s| !is_trustable_uri_scheme(s))
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            "open.trustedSchemes contains an invalid or prohibited URI scheme",
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", "open.trustedSchemes".into())
+        .with_hint(
+            "Use bare native scheme names such as `my-editor` in `~/.runtree/config.yaml` or your personal `runtree.local.yaml`.",
+        ));
+    }
+    for (scheme, app) in &open.schemes {
+        if !is_valid_uri_scheme_name(scheme) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "open.schemes contains an invalid URI scheme key",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "open.schemes".into())
+            .with_hint("Use bare URI scheme names without `:` or whitespace (for example `https` or `postgresql`)."));
+        }
+        if app.trim().is_empty() || app.chars().any(char::is_control) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid open.schemes.{scheme}: launcher value must be non-empty without control characters"),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", format!("open.schemes.{scheme}").into())
+            .with_hint("Specify an application name or `\"none\"` to print/copy URLs without launching an app."));
+        }
+    }
+    for (name, target) in &open.apps {
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                "open.apps contains an empty or invalid application key",
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", "open.apps".into()));
+        }
+        if target.trim().is_empty() || target.chars().any(char::is_control) {
+            return Err(RuntreeError::new(
+                "CONFIG_INVALID",
+                format!("Invalid open.apps.{name}: replacement app must be non-empty without control characters"),
+                ExitCode::InvalidArgs,
+            )
+            .with_detail("field", format!("open.apps.{name}").into())
+            .with_hint("Specify a replacement application name or `\"none\"`."));
+        }
+    }
+    Ok(())
+}
+
+fn validate_proxy_config(proxy: &ProxyConfig) -> RuntreeResult<()> {
+    let url_ok = !proxy.url.is_empty()
+        && !proxy
+            .url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        && url::Url::parse(&proxy.url).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") && u.host().is_some()
+        });
+    if !url_ok {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            "Invalid proxy.url: expected an http, https, socks5, or socks5h URL with a host and no whitespace",
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", "proxy.url".into())
+        .with_hint("Use a proxy URL such as \"http://127.0.0.1:9090\" or \"socks5h://127.0.0.1:1080\"."));
+    }
+    if let Some(ref ca_cert) = proxy.ca_cert
+        && (ca_cert.trim().is_empty() || ca_cert.chars().any(char::is_control))
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            "Invalid proxy.caCert: path must be non-empty without control characters",
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", "proxy.caCert".into()));
+    }
+    if proxy.no_proxy.chars().any(char::is_control) {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            "Invalid proxy.noProxy: must not contain control characters",
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", "proxy.noProxy".into()));
+    }
+    Ok(())
+}
+
 impl MachineConfig {
     /// Validates semantic constraints on machine-wide configuration (`~/.runtree/config.yaml` or `/etc/runtree/config.yaml`).
     pub fn validate(&self) -> RuntreeResult<()> {
@@ -1625,30 +1723,45 @@ impl MachineConfig {
                 .with_detail("field", "routing.key".into()));
             }
         }
-        if let Some(ref open) = self.open
-            && open
-                .trusted_schemes
-                .iter()
-                .any(|s| !is_trustable_uri_scheme(s))
-        {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                "open.trustedSchemes contains an invalid or prohibited URI scheme",
-                ExitCode::InvalidArgs,
-            )
-            .with_detail("field", "open.trustedSchemes".into())
-            .with_hint("Use bare native scheme names without `:`."));
+        if let Some(ref open) = self.open {
+            validate_open_preferences(open)?;
+        }
+        if let Some(ref proxy) = self.proxy {
+            validate_proxy_config(proxy)?;
         }
         if let Some(ref wt) = self.worktree
             && let Some(ref base_dir) = wt.base_dir
-            && (base_dir.trim().is_empty() || base_dir.chars().any(|c| c.is_control()))
         {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                "Invalid worktree.baseDir: must be a non-empty path without control characters",
-                ExitCode::InvalidArgs,
-            )
-            .with_detail("field", "worktree.baseDir".into()));
+            let trimmed = base_dir.trim();
+            if trimmed.is_empty() || base_dir.chars().any(char::is_control) {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid worktree.baseDir: must be a non-empty path without control characters",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "worktree.baseDir".into()));
+            }
+            if trimmed.starts_with('~') && trimmed != "~" && !trimmed.starts_with("~/") {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid worktree.baseDir: `~user` home expansion is not supported; use `~/` or an absolute path",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "worktree.baseDir".into())
+                .with_hint("Use `~/...` for your own home directory or an explicit absolute path."));
+            }
+            let without_repo = trimmed.replace("{repo}", "");
+            if without_repo.contains('{') || without_repo.contains('}') {
+                return Err(RuntreeError::new(
+                    "CONFIG_INVALID",
+                    "Invalid worktree.baseDir: unsupported placeholder (only `{repo}` is allowed)",
+                    ExitCode::InvalidArgs,
+                )
+                .with_detail("field", "worktree.baseDir".into())
+                .with_hint(
+                    "Remove unknown `{...}` placeholders or use `{repo}` for the repository slug.",
+                ));
+            }
         }
         Ok(())
     }

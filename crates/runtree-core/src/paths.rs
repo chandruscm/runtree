@@ -594,14 +594,19 @@ pub(crate) fn check_personal_path(path: &Path) -> RuntreeResult<()> {
     Ok(())
 }
 
-fn current_home_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Some(PathBuf::from(home));
+fn current_home_dir_from(home_env: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    match home_env {
+        Some(h) if h.is_empty() => None,
+        Some(h) => {
+            let p = PathBuf::from(h);
+            p.is_absolute().then_some(p)
+        }
+        None => dirs::home_dir().filter(|p| p.is_absolute()),
     }
-    dirs::home_dir()
+}
+
+fn current_home_dir() -> Option<PathBuf> {
+    current_home_dir_from(std::env::var_os("HOME"))
 }
 
 fn prefer_yaml_or_yml(dir: &Path, stem: &str) -> PathBuf {
@@ -750,5 +755,16 @@ mod tests {
             assert_eq!(runtree_home_dir().unwrap(), custom_state);
             assert_eq!(user_machine_config_path(), outside);
         });
+    }
+
+    #[test]
+    fn current_home_dir_from_rejects_empty_and_relative_home() {
+        assert_eq!(current_home_dir_from(Some("".into())), None);
+        assert_eq!(current_home_dir_from(Some(".".into())), None);
+        assert_eq!(current_home_dir_from(Some("relative/home".into())), None);
+        assert_eq!(
+            current_home_dir_from(Some("/home/dev".into())),
+            Some(PathBuf::from("/home/dev"))
+        );
     }
 }

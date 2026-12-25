@@ -234,7 +234,7 @@ pub fn flatten_wildcard_label(labels: &[String]) -> String {
     if clean.len() <= 63 {
         return clean;
     }
-    let full_hash = crate::worktree_state::fnv1a64_hex(&clean);
+    let full_hash = crate::worktree_state::fnv1a64_hex(&labels.join("\0"));
     let hash8 = &full_hash[..8];
     let prefix = clean[..54].trim_end_matches('-');
     if prefix.is_empty() {
@@ -290,11 +290,15 @@ pub fn loopback_rewrites_for_routes<'a>(
                     continue;
                 }
                 let local_scheme = if route.https { "https" } else { "http" }.to_string();
+                let host_header = route
+                    .public_hostname
+                    .clone()
+                    .unwrap_or_else(|| format_host_port(&route.hostname, route.proxy_port));
                 rewrites.push(runtree_protocol::LoopbackRewrite {
                     public_origin,
                     local_scheme,
                     local_port: route.proxy_port,
-                    host_header: Some(format_host_port(&route.hostname, route.proxy_port)),
+                    host_header: Some(host_header),
                     is_local_proxy: true,
                 });
             }
@@ -318,8 +322,16 @@ pub fn loopback_rewrites_for_routes<'a>(
             .len()
             .cmp(&a.public_origin.len())
             .then_with(|| a.public_origin.cmp(&b.public_origin))
+            .then_with(|| a.host_header.cmp(&b.host_header))
+            .then_with(|| a.local_scheme.cmp(&b.local_scheme))
+            .then_with(|| a.local_port.cmp(&b.local_port))
     });
-    rewrites.dedup_by(|a, b| a.public_origin == b.public_origin);
+    rewrites.dedup_by(|a, b| {
+        a.public_origin == b.public_origin
+            && a.host_header == b.host_header
+            && a.local_scheme == b.local_scheme
+            && a.local_port == b.local_port
+    });
     rewrites
 }
 
@@ -778,6 +790,22 @@ services: {}
         let flat_b = flatten_wildcard_label(&long_b);
         assert!(flat_b.len() <= 63);
         assert_ne!(flat_a, flat_b);
+
+        // Structured label boundary differences hash distinctly even when flattened text matches.
+        let boundary_a = vec![
+            "alpha-beta".into(),
+            "gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda".into(),
+            "svc.myproj".into(),
+        ];
+        let boundary_b = vec![
+            "alpha".into(),
+            "beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda".into(),
+            "svc.myproj".into(),
+        ];
+        assert_ne!(
+            flatten_wildcard_label(&boundary_a),
+            flatten_wildcard_label(&boundary_b)
+        );
     }
 
     #[test]
@@ -872,13 +900,13 @@ services: {}
             rw.public_origin == web.origin
                 && rw.local_scheme == "http"
                 && rw.local_port == 1356
-                && rw.host_header.as_deref() == Some("local.feat-auth.myproj.localhost:1356")
+                && rw.host_header.as_deref() == Some("local-feat-auth-myproj.preview.acme.dev")
                 && rw.is_local_proxy
         }));
         assert!(rewrites.iter().any(|rw| {
             rw.public_origin == api.origin
                 && rw.local_port == 1356
-                && rw.host_header.as_deref() == Some("local.feat-auth.api.myproj.localhost:1356")
+                && rw.host_header.as_deref() == Some("local-feat-auth-api-myproj.preview.acme.dev")
         }));
     }
 

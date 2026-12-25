@@ -635,33 +635,40 @@ mod tests {
 
     #[test]
     fn every_fixed_object_rejects_an_extra_key() {
-        for (def, schema) in REPO_SCHEMA["$defs"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(n, s)| (n.as_str(), s))
-            .chain([("RuntreeConfig", &*REPO_SCHEMA)])
-        {
-            if !schema["properties"].is_object() {
-                continue;
+        let machine_schema = runtree_protocol::build_machine_json_schema();
+        for (root_name, root_schema) in [
+            ("RuntreeConfig", &*REPO_SCHEMA),
+            ("RuntreeConfig", &*MERGED_SCHEMA),
+            ("MachineConfig", &machine_schema),
+        ] {
+            for (def, schema) in root_schema["$defs"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(n, s)| (n.as_str(), s))
+                .chain([(root_name, root_schema)])
+            {
+                if !schema["properties"].is_object() {
+                    continue;
+                }
+                let mut diagnostics = Diagnostics {
+                    root_schema,
+                    sources: &[],
+                    complete: false,
+                    path: vec![],
+                    issues: vec![],
+                };
+                diagnostics.visit(
+                    &json!({"undeclared":"private-value"}),
+                    schema,
+                    def,
+                    LiteralMode::None,
+                );
+                let error = diagnostics.finish().unwrap_err();
+                assert_eq!(error.code, "CONFIG_UNKNOWN_FIELD", "{root_name}::{def}");
+                assert_eq!(error.details.as_ref().unwrap()["definition"], def);
+                assert!(!format!("{error:?}").contains("private-value"));
             }
-            let mut diagnostics = Diagnostics {
-                root_schema: &REPO_SCHEMA,
-                sources: &[],
-                complete: false,
-                path: vec![],
-                issues: vec![],
-            };
-            diagnostics.visit(
-                &json!({"undeclared":"private-value"}),
-                schema,
-                def,
-                LiteralMode::None,
-            );
-            let error = diagnostics.finish().unwrap_err();
-            assert_eq!(error.code, "CONFIG_UNKNOWN_FIELD", "{def}");
-            assert_eq!(error.details.as_ref().unwrap()["definition"], def);
-            assert!(!format!("{error:?}").contains("private-value"));
         }
     }
 
