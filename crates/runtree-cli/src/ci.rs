@@ -6,7 +6,6 @@
 //! (JUnit XML + GFM Markdown summary).
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder};
 use std::io::IsTerminal as _;
@@ -19,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -258,17 +257,14 @@ fn compute_ci_exit_code(inputs: ExitCodeInputs) -> i32 {
 }
 
 /// RAII guard for a short `0o700` ephemeral state directory (`rt-eph-<rand>`).
-struct EphemeralStateDir {
+pub(crate) struct EphemeralStateDir {
     path: PathBuf,
-    prev_home: Option<OsString>,
-    prev_socket: Option<OsString>,
-    env_installed: bool,
 }
 
 static EPHEMERAL_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl EphemeralStateDir {
-    fn create() -> RuntreeResult<Self> {
+    pub(crate) fn create() -> RuntreeResult<Self> {
         let xdg = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -311,12 +307,7 @@ impl EphemeralStateDir {
             match DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => {
                     let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
-                    return Ok(Self {
-                        path: candidate,
-                        prev_home: None,
-                        prev_socket: None,
-                        env_installed: false,
-                    });
+                    return Ok(Self { path: candidate });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
@@ -339,45 +330,13 @@ impl EphemeralStateDir {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Redirects `RUNTREE_HOME` to this ephemeral directory and clears any inherited
-    /// `RUNTREE_DAEMON_SOCKET` so all `runtree_core::paths` and `DaemonClient` calls
-    /// stay strictly hermetic to this CI invocation.
-    fn install_process_env(&mut self) {
-        if self.env_installed {
-            return;
-        }
-        self.prev_home = std::env::var_os("RUNTREE_HOME");
-        self.prev_socket = std::env::var_os("RUNTREE_DAEMON_SOCKET");
-        // SAFETY: invoked sequentially before the ephemeral CI engine spawns any
-        // concurrent tasks or child processes in this single-command CLI invocation.
-        unsafe {
-            std::env::set_var("RUNTREE_HOME", &self.path);
-            std::env::remove_var("RUNTREE_DAEMON_SOCKET");
-        }
-        self.env_installed = true;
     }
 }
 
 impl Drop for EphemeralStateDir {
     fn drop(&mut self) {
-        if self.env_installed {
-            // SAFETY: invoked at teardown after all ephemeral CI tasks have finished
-            // and the private daemon has exited.
-            unsafe {
-                match &self.prev_home {
-                    Some(prev) => std::env::set_var("RUNTREE_HOME", prev),
-                    None => std::env::remove_var("RUNTREE_HOME"),
-                }
-                match &self.prev_socket {
-                    Some(prev) => std::env::set_var("RUNTREE_DAEMON_SOCKET", prev),
-                    None => std::env::remove_var("RUNTREE_DAEMON_SOCKET"),
-                }
-            }
-        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -587,13 +546,20 @@ impl SignalWatcher {
 }
 
 /// Runs the complete atomic ephemeral CI lifecycle:
-/// hermetic state dir -> config/confirm -> startup + verify -> optional exec ->
-/// pre-teardown redacted diagnostics -> signal-budgeted teardown -> JUnit/Markdown/JSON output.
-pub(crate) async fn run_ephemeral_ci(opts: EphemeralCiOptions) -> RuntreeResult<i32> {
-    Box::pin(run_ephemeral_ci_inner(opts)).await
+/// hermetic state dir (pre-installed before Tokio starts) -> config/confirm ->
+/// startup + verify -> optional exec -> pre-teardown redacted diagnostics ->
+/// signal-budgeted teardown -> JUnit/Markdown/JSON output.
+pub(crate) async fn run_ephemeral_ci(
+    opts: EphemeralCiOptions,
+    state_dir: EphemeralStateDir,
+) -> RuntreeResult<i32> {
+    Box::pin(run_ephemeral_ci_inner(opts, state_dir)).await
 }
 
-async fn run_ephemeral_ci_inner(opts: EphemeralCiOptions) -> RuntreeResult<i32> {
+async fn run_ephemeral_ci_inner(
+    opts: EphemeralCiOptions,
+    state_dir: EphemeralStateDir,
+) -> RuntreeResult<i32> {
     let run_started = Instant::now();
     let effective_json = should_emit_json(opts.json_mode);
     let timeout_ms = if opts.timeout_ms == 0 {
@@ -615,11 +581,6 @@ async fn run_ephemeral_ci_inner(opts: EphemeralCiOptions) -> RuntreeResult<i32> 
         )
         .with_hint("Specify either `--preset <name>` or explicit `service=environment` pairs."));
     }
-
-    // Step 1: Hermetic short temp state directory (installed before loading config so
-    // `~/.runtree` personal state cannot leak into CI runs).
-    let mut state_dir = EphemeralStateDir::create()?;
-    state_dir.install_process_env();
 
     // Step 2: Config discovery, selection composition, and confirm policy enforcement.
     let cwd = std::env::current_dir()
@@ -1182,21 +1143,73 @@ fn build_ci_exec_command(exec: &ResolvedExec) -> RuntreeResult<Command> {
     Ok(cmd)
 }
 
-async fn drain_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut captured = Vec::new();
+#[derive(Clone, Copy)]
+enum ForwardStream {
+    Stdout,
+    Stderr,
+}
+
+fn push_capped_utf8(buf: &mut String, piece: &str, cap: usize) {
+    if piece.is_empty() || buf.len() >= cap {
+        return;
+    }
+    let remaining = cap - buf.len();
+    if piece.len() <= remaining {
+        buf.push_str(piece);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !piece.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&piece[..end]);
+    }
+}
+
+async fn write_forwarded(target: ForwardStream, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    match target {
+        ForwardStream::Stdout => {
+            let mut out = tokio::io::stdout();
+            let _ = out.write_all(text.as_bytes()).await;
+            let _ = out.flush().await;
+        }
+        ForwardStream::Stderr => {
+            let mut err = tokio::io::stderr();
+            let _ = err.write_all(text.as_bytes()).await;
+            let _ = err.flush().await;
+        }
+    }
+}
+
+async fn drain_redacted_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    sensitive: SensitiveValues,
+    forward: Option<ForwardStream>,
+    cap: usize,
+) -> String {
+    let mut redactor = sensitive.ansi_stream_redactor();
+    let mut captured = String::new();
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if captured.len() < cap {
-                    let take = (cap - captured.len()).min(n);
-                    captured.extend_from_slice(&chunk[..take]);
+                let scrubbed = redactor.push(&chunk[..n]);
+                if let Some(target) = forward {
+                    write_forwarded(target, &scrubbed).await;
                 }
+                push_capped_utf8(&mut captured, &scrubbed, cap);
             }
         }
     }
-    captured
+    let tail = redactor.finish();
+    if let Some(target) = forward {
+        write_forwarded(target, &tail).await;
+    }
+    push_capped_utf8(&mut captured, &tail, cap);
+    captured.trim_end_matches('\n').to_string()
 }
 
 async fn run_ci_exec_command(
@@ -1232,17 +1245,15 @@ async fn run_ci_exec_command(
         }
     };
 
-    if capture_stdio {
+    let pipe_stdio = capture_stdio || non_interactive;
+    if pipe_stdio {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     } else {
-        if non_interactive {
-            cmd.stdin(Stdio::null());
-        } else {
-            cmd.stdin(Stdio::inherit());
-        }
-        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
     }
 
     let mut child = match cmd.spawn() {
@@ -1272,14 +1283,24 @@ async fn run_ci_exec_command(
     };
 
     let child_pgid = child.id();
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|s| tokio::spawn(drain_bounded_pipe(s, MAX_EXEC_CAPTURE_BYTES)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|s| tokio::spawn(drain_bounded_pipe(s, MAX_EXEC_CAPTURE_BYTES)));
+    let forward_stdout = (!capture_stdio && non_interactive).then_some(ForwardStream::Stdout);
+    let forward_stderr = (!capture_stdio && non_interactive).then_some(ForwardStream::Stderr);
+    let stdout_task = child.stdout.take().map(|s| {
+        tokio::spawn(drain_redacted_pipe(
+            s,
+            exec.sensitive.clone(),
+            forward_stdout,
+            MAX_EXEC_CAPTURE_BYTES,
+        ))
+    });
+    let stderr_task = child.stderr.take().map(|s| {
+        tokio::spawn(drain_redacted_pipe(
+            s,
+            exec.sensitive.clone(),
+            forward_stderr,
+            MAX_EXEC_CAPTURE_BYTES,
+        ))
+    });
 
     let mut timed_out = false;
     let mut interrupted_sig: Option<i32> = None;
@@ -1315,31 +1336,23 @@ async fn run_ci_exec_command(
     }
 
     let stdout_str = match stdout_task {
-        Some(h) => {
-            let bytes = tokio::time::timeout(Duration::from_millis(250), h)
+        Some(h) => Some(
+            tokio::time::timeout(Duration::from_millis(250), h)
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .unwrap_or_default();
-            Some(
-                exec.sensitive
-                    .redact(String::from_utf8_lossy(&bytes).trim_end_matches('\n')),
-            )
-        }
+                .unwrap_or_default(),
+        ),
         None => None,
     };
     let stderr_str = match stderr_task {
-        Some(h) => {
-            let bytes = tokio::time::timeout(Duration::from_millis(250), h)
+        Some(h) => Some(
+            tokio::time::timeout(Duration::from_millis(250), h)
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .unwrap_or_default();
-            Some(
-                exec.sensitive
-                    .redact(String::from_utf8_lossy(&bytes).trim_end_matches('\n')),
-            )
-        }
+                .unwrap_or_default(),
+        ),
         None => None,
     };
 

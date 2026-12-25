@@ -2963,4 +2963,51 @@ presets:
     let junit_text = fs::read_to_string(&artifact_files[0].1).unwrap();
     assert!(junit_text.contains(redacted), "{junit_text}");
     assert_no_ephemeral_dirs(xdg.path());
+
+    // Also verify `--text` mode streams redacted stdout/stderr without leaking the canary.
+    let text_junit = tmp.path().join("fail-text.xml");
+    let text_out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .env("CANARY_SECRET", canary)
+        .args([
+            "ci",
+            "--text",
+            "-p",
+            "local",
+            "-s",
+            "api",
+            "--junit",
+            text_junit.to_str().unwrap(),
+            "--",
+            "python3",
+            "fail_cmd.py",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(42));
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    let text_stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(
+        !text_stdout.contains(canary),
+        "secret canary leaked in --text stdout: {text_stdout}"
+    );
+    assert!(
+        !text_stderr.contains(canary),
+        "secret canary leaked in --text stderr: {text_stderr}"
+    );
+    assert!(
+        text_stdout.contains(redacted),
+        "expected redacted canary marker in --text stdout: {text_stdout}"
+    );
+    let text_xml = fs::read_to_string(&text_junit).unwrap();
+    assert!(!text_xml.contains(canary), "canary leaked in --text junit");
+    assert!(
+        text_xml.contains(redacted),
+        "expected redacted marker in --text junit"
+    );
+    assert_no_ephemeral_dirs(xdg.path());
 }

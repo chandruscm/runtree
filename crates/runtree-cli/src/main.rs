@@ -87,14 +87,44 @@ fn main() -> StdExitCode {
         );
         return StdExitCode::from((print_error(&err, false) & 0xff) as u8);
     }
-    if let Some(ref dir) = cli.state_dir {
-        // SAFETY: runs synchronously on the main thread before Tokio spawns any worker threads.
-        unsafe {
-            std::env::set_var("RUNTREE_HOME", dir);
-        }
-    }
     let json_flag = cli.json;
     output::set_force_text(cli.text);
+
+    let is_ephemeral_cmd = matches!(
+        cli.command,
+        Some(
+            Commands::Ci { .. }
+                | Commands::Start {
+                    ephemeral: true,
+                    ..
+                }
+        )
+    );
+    let ephemeral_state_dir = if is_ephemeral_cmd {
+        match ci::EphemeralStateDir::create() {
+            Ok(dir) => {
+                // SAFETY: runs synchronously on the main thread before Tokio spawns any worker threads.
+                unsafe {
+                    std::env::set_var("RUNTREE_HOME", dir.path());
+                    std::env::remove_var("RUNTREE_DAEMON_SOCKET");
+                }
+                Some(dir)
+            }
+            Err(err) => {
+                return StdExitCode::from(
+                    (print_error(&err, should_emit_json(json_flag)) & 0xff) as u8,
+                );
+            }
+        }
+    } else {
+        if let Some(ref dir) = cli.state_dir {
+            // SAFETY: runs synchronously on the main thread before Tokio spawns any worker threads.
+            unsafe {
+                std::env::set_var("RUNTREE_HOME", dir);
+            }
+        }
+        None
+    };
 
     // Static musl Linux builds default pthread stacks to 128 KiB; give Tokio workers 2 MiB stacks.
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -116,7 +146,7 @@ fn main() -> StdExitCode {
         }
     };
     let code = rt.block_on(async move {
-        match Box::pin(run_cli(cli)).await {
+        match Box::pin(run_cli(cli, ephemeral_state_dir)).await {
             Ok(exit_code) => exit_code,
             Err(err) => print_error(&err, should_emit_json(json_flag)),
         }
@@ -242,7 +272,10 @@ fn extract_ephemeral_selectors(
     Ok((preset, explicit))
 }
 
-async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
+async fn run_cli(
+    mut cli: Cli,
+    ephemeral_state_dir: Option<ci::EphemeralStateDir>,
+) -> RuntreeResult<i32> {
     if let Some(Commands::Ci {
         selections,
         compact,
@@ -256,6 +289,13 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
         command,
     }) = cli.command
     {
+        let state_dir = ephemeral_state_dir.ok_or_else(|| {
+            RuntreeError::new(
+                "EPHEMERAL_STATE_DIR_FAILED",
+                "Missing ephemeral state directory",
+                ExitCode::GeneralError,
+            )
+        })?;
         let (preset, explicit_selections) =
             extract_ephemeral_selectors(&cli.selectors, selections, "runtree ci")?;
         let timeout_ms = match ci.timeout.as_deref() {
@@ -292,7 +332,7 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
             proxy,
             confirm_mode_override: None,
         };
-        return ci::run_ephemeral_ci(opts).await;
+        return ci::run_ephemeral_ci(opts, state_dir).await;
     }
 
     if let Some(Commands::Start {
@@ -320,6 +360,13 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
         exec_cmd,
     }) = cli.command
     {
+        let state_dir = ephemeral_state_dir.ok_or_else(|| {
+            RuntreeError::new(
+                "EPHEMERAL_STATE_DIR_FAILED",
+                "Missing ephemeral state directory",
+                ExitCode::GeneralError,
+            )
+        })?;
         if interactive
             || dry_run
             || configured
@@ -382,7 +429,7 @@ async fn run_cli(mut cli: Cli) -> RuntreeResult<i32> {
             proxy,
             confirm_mode_override: None,
         };
-        return ci::run_ephemeral_ci(opts).await;
+        return ci::run_ephemeral_ci(opts, state_dir).await;
     }
 
     let selector = target::resolve(&mut cli).await?;
