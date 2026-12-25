@@ -24,9 +24,10 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp "target/$TARGET/release/runtree" "$STAGE/runtree"
 chmod +x "$STAGE/runtree"
+cp LICENSE-APACHE LICENSE-MIT "$STAGE/"
 
 ARCHIVE="$OUT_DIR/runtree-v${VERSION}-${TARGET}.tar.gz"
-tar -czf "$ARCHIVE" -C "$STAGE" runtree
+tar -czf "$ARCHIVE" -C "$STAGE" runtree LICENSE-APACHE LICENSE-MIT
 
 if command -v shasum >/dev/null 2>&1; then
   shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"

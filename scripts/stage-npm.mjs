@@ -9,8 +9,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const WRAPPER_DIR = path.join(REPO_ROOT, 'packaging', 'npm', 'runtree');
 const CARGO_TOML_PATH = path.join(REPO_ROOT, 'Cargo.toml');
-const LICENSE_PATH = path.join(REPO_ROOT, 'LICENSE');
+const LICENSE_FILES = ['LICENSE-APACHE', 'LICENSE-MIT'];
 const README_PATH = path.join(REPO_ROOT, 'README.md');
+
+function copyLicenseFiles(destDir) {
+  for (const filename of LICENSE_FILES) {
+    fs.copyFileSync(path.join(REPO_ROOT, filename), path.join(destDir, filename));
+  }
+}
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 
@@ -150,9 +156,9 @@ function buildPlatformPackageJson(baseMeta, platform, version, isStub) {
   };
 
   if (isStub) {
-    pkg.files = ['LICENSE'];
+    pkg.files = [...LICENSE_FILES];
   } else {
-    pkg.files = ['bin/runtree', 'LICENSE'];
+    pkg.files = ['bin/runtree', ...LICENSE_FILES];
   }
 
   return pkg;
@@ -187,7 +193,7 @@ function stageBootstrapStubs(baseMeta, outDir) {
       path.join(pkgDir, 'package.json'),
       buildPlatformPackageJson(baseMeta, platform, stubVersion, true)
     );
-    fs.copyFileSync(LICENSE_PATH, path.join(pkgDir, 'LICENSE'));
+    copyLicenseFiles(pkgDir);
     publishOrder.push(relDir);
   }
 
@@ -202,13 +208,13 @@ function stageBootstrapStubs(baseMeta, outDir) {
     homepage: baseMeta.homepage,
     bugs: baseMeta.bugs,
     repository: baseMeta.repository,
-    files: ['LICENSE', 'README.md'],
+    files: ['README.md', ...LICENSE_FILES],
     publishConfig: {
       access: 'public',
     },
   };
   writeJson(path.join(rootDir, 'package.json'), rootStub);
-  fs.copyFileSync(LICENSE_PATH, path.join(rootDir, 'LICENSE'));
+  copyLicenseFiles(rootDir);
   fs.copyFileSync(README_PATH, path.join(rootDir, 'README.md'));
   publishOrder.push(rootRelDir);
 
@@ -287,7 +293,7 @@ function stageRelease(baseMeta, opts) {
       path.join(pkgDir, 'package.json'),
       buildPlatformPackageJson(baseMeta, platform, version, false)
     );
-    fs.copyFileSync(LICENSE_PATH, path.join(pkgDir, 'LICENSE'));
+    copyLicenseFiles(pkgDir);
     publishOrder.push(relDir);
   }
 
@@ -314,7 +320,7 @@ function stageRelease(baseMeta, opts) {
   fs.copyFileSync(wrapperSrc, wrapperDest);
   fs.chmodSync(wrapperDest, 0o755);
   fs.copyFileSync(README_PATH, path.join(rootDir, 'README.md'));
-  fs.copyFileSync(LICENSE_PATH, path.join(rootDir, 'LICENSE'));
+  copyLicenseFiles(rootDir);
   publishOrder.push(rootRelDir);
 
   fs.writeFileSync(path.join(outDir, 'publish-order.txt'), `${publishOrder.join('\n')}\n`, 'utf8');

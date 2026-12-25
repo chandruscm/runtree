@@ -241,4 +241,11 @@ Only an active personal file outside the checkout can authorize native link sche
 
 ## License
 
-[MIT](./LICENSE) © Chandramohan Sudar
+Licensed under either of:
+
+- [Apache License, Version 2.0](./LICENSE-APACHE)
+- [MIT License](./LICENSE-MIT)
+
+at your option. © Chandramohan Sudar
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in runtree by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
