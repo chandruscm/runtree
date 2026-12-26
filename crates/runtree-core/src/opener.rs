@@ -233,7 +233,7 @@ pub fn open_link_with_preferences(
                 return Ok(OpenOutcome::AppFallback {
                     requested_app: Some(app_name.to_string()),
                     reason: format!(
-                        "Refused to launch `{app_name}` from repository config because it is not a bare application name; configure trusted app paths in `~/.runtree/config.yaml` under `open.apps` or `open.schemes`."
+                        "Refused to launch `{app_name}` from repository config because it is not a bare application name; configure trusted app paths in `~/.runtree/config.yaml` or your personal `runtree.local.yaml` under `open.apps` or `open.schemes`."
                     ),
                 });
             }

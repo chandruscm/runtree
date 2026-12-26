@@ -208,7 +208,12 @@ pub fn ensure_secure_dir(dir: &Path) -> RuntreeResult<()> {
                 dir.display()
             ),
             ExitCode::GeneralError,
-        ));
+        )
+        .with_hint(format!(
+            "Ensure {} is a directory you own with mode 0700 (e.g. `chmod 700 {}`), or choose another `--state-dir`.",
+            dir.display(),
+            dir.display()
+        )));
     }
     Ok(())
 }

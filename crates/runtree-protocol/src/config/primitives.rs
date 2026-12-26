@@ -334,6 +334,9 @@ pub fn parse_duration_ms(value: &str) -> RuntreeResult<u64> {
                 "Duration exceeds the supported maximum (365 days)",
                 ExitCode::InvalidArgs,
             )
+            .with_hint(
+                "Use a shorter duration such as `30s`, `5m`, or `1440m` (at most `525600m`).",
+            )
         })?;
     Ok(ms)
 }
