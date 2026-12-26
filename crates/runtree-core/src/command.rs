@@ -359,6 +359,17 @@ fn resolve_executable_in_path(
     )))
 }
 
+/// Resolves `bin` against `effective_path` (or `cwd` if `bin` contains `/`),
+/// returning the canonical path when available.
+pub fn resolve_executable_path(
+    bin: &str,
+    cwd: &Path,
+    effective_path: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let found = resolve_executable_in_path(bin, cwd, effective_path).ok()?;
+    Some(fs::canonicalize(&found).unwrap_or(found))
+}
+
 /// Verify executable availability without running application code.
 pub fn check_service_binary_preflight(
     service: &str,

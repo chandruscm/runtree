@@ -5,12 +5,13 @@ use nix::unistd::{Pid, getpgid, getpgrp};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-use runtree_core::command::{LaunchCommand, build_launch_command};
+use runtree_core::command::{LaunchCommand, build_launch_command, resolve_executable_path};
 use runtree_core::process_probe::SystemProcessSnapshot;
 use runtree_core::resolver::apply_route_environment;
 use runtree_core::runtime::default_interactive_shell;
@@ -99,6 +100,30 @@ pub(crate) fn normalize_path_for_fingerprint(path: &str) -> Vec<String> {
     out
 }
 
+/// Filters normalized `PATH` entries down to directories that exist on disk
+/// (resolving relative entries against `cwd`) since non-existent directories
+/// cannot influence POSIX executable lookup.
+fn existing_path_entries(path: &str, cwd: &Path) -> Vec<String> {
+    normalize_path_for_fingerprint(path)
+        .into_iter()
+        .filter(|entry| {
+            let p = Path::new(entry);
+            if p.is_absolute() {
+                p.is_dir()
+            } else {
+                cwd.join(p).is_dir()
+            }
+        })
+        .collect()
+}
+
+#[derive(serde::Serialize)]
+enum CallerPathFingerprint {
+    Overridden,
+    DirectBinary(Option<String>),
+    PathDirs(Option<Vec<String>>),
+}
+
 fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
     use std::hash::{Hash, Hasher};
     fn digest(data: impl serde::Serialize) -> u64 {
@@ -109,11 +134,24 @@ fn launch_fingerprint(req: &StartServiceRequest) -> LaunchFingerprint {
         hasher.finish()
     }
     let effective_caller_path = if req.env.contains_key("PATH") {
-        None
+        CallerPathFingerprint::Overridden
     } else {
-        req.caller_path
-            .as_deref()
-            .map(normalize_path_for_fingerprint)
+        match build_launch_command(&req.command) {
+            LaunchCommand::Direct(argv) if argv.first().is_some_and(|bin| !bin.contains('/')) => {
+                let resolved = resolve_executable_path(
+                    &argv[0],
+                    Path::new(&req.cwd),
+                    req.caller_path.as_deref(),
+                )
+                .map(|p| p.to_string_lossy().into_owned());
+                CallerPathFingerprint::DirectBinary(resolved)
+            }
+            _ => CallerPathFingerprint::PathDirs(
+                req.caller_path
+                    .as_deref()
+                    .map(|p| existing_path_entries(p, Path::new(&req.cwd))),
+            ),
+        }
     };
     let fingerprint_caller_env: BTreeMap<&str, &str> = req
         .caller_env
@@ -3448,6 +3486,8 @@ mod tests {
 
     #[test]
     fn caller_path_fingerprint_normalizes_duplicates_and_respects_order_and_explicit_env_path() {
+        use std::os::unix::fs::PermissionsExt;
+
         assert_eq!(
             normalize_path_for_fingerprint("/a:/b:/a/:/c::/b"),
             vec!["/a", "/b", "/c"]
@@ -3457,21 +3497,38 @@ mod tests {
             vec!["/", "/usr/bin"]
         );
 
-        let base = |caller_path: Option<&str>, env_path: Option<&str>| {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let shims = tmp.path().join("shims");
+        let custom = tmp.path().join("custom");
+        let bin_dir = tmp.path().join("bin");
+        let shadow_dir = tmp.path().join("shadow");
+        let empty_dir = tmp.path().join("empty");
+        for dir in [&shims, &custom, &bin_dir, &shadow_dir, &empty_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let missing = tmp.path().join("does-not-exist");
+
+        for dir in [&bin_dir, &shadow_dir] {
+            let tool = dir.join("my-tool");
+            std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let make = |command: &str, caller_path: Option<&str>, env_path: Option<&str>| {
             let mut env = BTreeMap::new();
             if let Some(ep) = env_path {
                 env.insert("PATH".into(), ep.into());
             }
             launch_fingerprint(&StartServiceRequest {
                 deployment_id: "d".into(),
-                repo_root: "/repo".into(),
+                repo_root: tmp.path().to_string_lossy().into_owned(),
                 worktree_slug: "main".into(),
-                worktree_path: "/repo".into(),
+                worktree_path: tmp.path().to_string_lossy().into_owned(),
                 env_name: "svc=local".into(),
                 service_id: "svc".into(),
                 scope: ServiceScope::Repository,
-                cwd: "/repo".into(),
-                command: "./svc".into(),
+                cwd: tmp.path().to_string_lossy().into_owned(),
+                command: command.into(),
                 caller_path: caller_path.map(str::to_owned),
                 caller_env: BTreeMap::new(),
                 env,
@@ -3493,24 +3550,53 @@ mod tests {
             })
         };
 
-        // Re-prepended duplicate prefix and trailing slash normalize identically.
+        let p_base = format!("{}:{}", shims.display(), bin_dir.display());
+        let p_dup_and_missing = format!(
+            "{}/:{}:{}:{}:",
+            shims.display(),
+            missing.display(),
+            bin_dir.display(),
+            shims.display()
+        );
+        let p_reordered = format!("{}:{}", bin_dir.display(), shims.display());
+        let p_custom = format!("{}:{p_base}", custom.display());
+
+        // Re-prepended duplicate prefix, trailing slash, and non-existent dirs normalize identically.
         assert_eq!(
-            base(Some("/shims:/usr/bin:/bin"), None)["callerPath"],
-            base(Some("/shims/:/usr/bin:/shims:/bin:"), None)["callerPath"]
+            make("./svc", Some(&p_base), None)["callerPath"],
+            make("./svc", Some(&p_dup_and_missing), None)["callerPath"]
         );
-        // Reordered or added directory changes the fingerprint.
+        // Reordered or added existing directory changes the fingerprint for scripts/shell commands.
         assert_ne!(
-            base(Some("/shims:/usr/bin:/bin"), None)["callerPath"],
-            base(Some("/usr/bin:/shims:/bin"), None)["callerPath"]
+            make("./svc", Some(&p_base), None)["callerPath"],
+            make("./svc", Some(&p_reordered), None)["callerPath"]
         );
         assert_ne!(
-            base(Some("/shims:/usr/bin:/bin"), None)["callerPath"],
-            base(Some("/custom:/shims:/usr/bin:/bin"), None)["callerPath"]
+            make("./svc", Some(&p_base), None)["callerPath"],
+            make("./svc", Some(&p_custom), None)["callerPath"]
+        );
+        // Direct bare-name binary resolves through PATH: unrelated existing dir does not conflict,
+        // while a shadowing binary or removing the binary's directory does conflict.
+        let p_direct_base = format!("{}", bin_dir.display());
+        let p_direct_unrelated = format!("{}:{}", empty_dir.display(), bin_dir.display());
+        let p_direct_shadow = format!("{}:{}", shadow_dir.display(), bin_dir.display());
+        let p_direct_missing = format!("{}", empty_dir.display());
+        assert_eq!(
+            make("my-tool --flag", Some(&p_direct_base), None)["callerPath"],
+            make("my-tool --flag", Some(&p_direct_unrelated), None)["callerPath"]
+        );
+        assert_ne!(
+            make("my-tool --flag", Some(&p_direct_base), None)["callerPath"],
+            make("my-tool --flag", Some(&p_direct_shadow), None)["callerPath"]
+        );
+        assert_ne!(
+            make("my-tool --flag", Some(&p_direct_base), None)["callerPath"],
+            make("my-tool --flag", Some(&p_direct_missing), None)["callerPath"]
         );
         // Explicit `env.PATH` makes caller_path irrelevant.
         assert_eq!(
-            base(Some("/a:/b"), Some("/fixed"))["callerPath"],
-            base(Some("/c:/d"), Some("/fixed"))["callerPath"]
+            make("./svc", Some(&p_base), Some("/fixed"))["callerPath"],
+            make("./svc", Some(&p_custom), Some("/fixed"))["callerPath"]
         );
     }
 
