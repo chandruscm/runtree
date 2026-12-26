@@ -615,19 +615,25 @@ fn finalize_log_query(
         }
         let before = req.before_context as usize;
         let after = req.after_context as usize;
-        let mut keep = vec![false; events.len()];
+        let n = events.len();
+        let mut diff = vec![0isize; n + 1];
         for &idx in &matched_indices {
             let start = idx.saturating_sub(before);
-            let end = (idx + after + 1).min(events.len());
-            for slot in &mut keep[start..end] {
-                *slot = true;
+            let end = idx.saturating_add(after).saturating_add(1).min(n);
+            if start < end {
+                diff[start] += 1;
+                diff[end] -= 1;
             }
         }
-        events = events
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, e)| keep[i].then_some(e))
-            .collect();
+        let mut active = 0isize;
+        let mut kept = Vec::with_capacity(n);
+        for (i, e) in events.into_iter().enumerate() {
+            active += diff[i];
+            if active > 0 {
+                kept.push(e);
+            }
+        }
+        events = kept;
     } else if req.count_only {
         let counts = aggregate_counts(events.iter());
         let next_cursor = events
@@ -907,14 +913,20 @@ where
     if allowed_panes.is_empty() || running_services.is_empty() {
         return (matched, 0);
     }
+    const MAX_WAIT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+    let bounded_after = |dur: Duration| {
+        tokio::time::Instant::now()
+            .checked_add(dur.min(Duration::from_millis(MAX_WAIT_MS)))
+            .unwrap_or_else(tokio::time::Instant::now)
+    };
     let start = Instant::now();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
-    let quiet_dur = wait_quiet_ms.map(Duration::from_millis);
+    let deadline = bounded_after(Duration::from_millis(timeout_ms.clamp(1, MAX_WAIT_MS)));
+    let quiet_dur = wait_quiet_ms.map(|ms| Duration::from_millis(ms.min(MAX_WAIT_MS)));
     if matched && quiet_dur.is_none() {
         return (true, 0);
     }
     let mut quiet_deadline = if matched {
-        quiet_dur.map(|d| tokio::time::Instant::now() + d)
+        quiet_dur.map(bounded_after)
     } else {
         None
     };
@@ -963,26 +975,26 @@ where
                         if re.is_match(&text) {
                             matched = true;
                             if let Some(qd) = quiet_dur {
-                                quiet_deadline = Some(tokio::time::Instant::now() + qd);
+                                quiet_deadline = Some(bounded_after(qd));
                             } else {
                                 return (true, start.elapsed().as_millis() as u64);
                             }
                         }
                     }
                 } else if let Some(qd) = quiet_dur {
-                    quiet_deadline = Some(tokio::time::Instant::now() + qd);
+                    quiet_deadline = Some(bounded_after(qd));
                 }
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                 if !matched && rescan_on_lag() {
                     matched = true;
                     if let Some(qd) = quiet_dur {
-                        quiet_deadline = Some(tokio::time::Instant::now() + qd);
+                        quiet_deadline = Some(bounded_after(qd));
                     } else {
                         return (true, start.elapsed().as_millis() as u64);
                     }
                 } else if matched && let Some(qd) = quiet_dur {
-                    quiet_deadline = Some(tokio::time::Instant::now() + qd);
+                    quiet_deadline = Some(bounded_after(qd));
                 }
             }
             Ok(Err(broadcast::error::RecvError::Closed)) => {
@@ -1023,7 +1035,20 @@ fn has_unescaped_slash(s: &str) -> bool {
     false
 }
 
+const MAX_REGEX_PATTERNS: usize = 64;
+const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn compile_regexes(patterns: &[String], flag: &str) -> RuntreeResult<Vec<Regex>> {
+    if patterns.len() > MAX_REGEX_PATTERNS {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            format!("Too many `{flag}` patterns (maximum {MAX_REGEX_PATTERNS})"),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(format!(
+            "Combine patterns with `|` or supply at most {MAX_REGEX_PATTERNS} `{flag}` flags."
+        )));
+    }
     let mut out = Vec::with_capacity(patterns.len());
     for pat in patterns {
         let trimmed = pat.trim();
@@ -1059,7 +1084,9 @@ pub fn compile_regexes(patterns: &[String], flag: &str) -> RuntreeResult<Vec<Reg
             .case_insensitive(case_insensitive)
             .multi_line(multi_line)
             .dot_matches_new_line(dot_matches_new_line)
-            .ignore_whitespace(ignore_whitespace);
+            .ignore_whitespace(ignore_whitespace)
+            .size_limit(MAX_REGEX_SIZE_BYTES)
+            .dfa_size_limit(MAX_REGEX_SIZE_BYTES);
         let re = builder.build().map_err(|e| {
             RuntreeError::new(
                 "INVALID_REGEX",
@@ -1350,8 +1377,11 @@ fn apply_truncation(
     }
 
     // Bounded causal window: head (35%) + tail (65%) with exact `omittedSeqRange` & steering hint.
-    let head_line_budget = ((max_lines * 35) / 100).max(1).min(max_lines - 1);
-    let head_byte_budget = (max_bytes * 35) / 100;
+    let head_line_budget = (((max_lines as u128) * 35) / 100)
+        .min(usize::MAX as u128)
+        .max(1) as usize;
+    let head_line_budget = head_line_budget.min(max_lines.saturating_sub(1).max(1));
+    let head_byte_budget = ((((max_bytes as u128) * 35) / 100).min(usize::MAX as u128)) as usize;
     let mut head_count = 0usize;
     let mut head_bytes = 0usize;
     for &sz in &sizes {
@@ -1421,5 +1451,67 @@ fn apply_truncation(
         omitted_seq_range: Some([first_omitted, last_omitted]),
         omitted_count: Some(omitted_count),
         hint: Some(hint),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtree_protocol::LogQueryRequest;
+
+    #[test]
+    fn compile_regexes_rejects_excessive_pattern_count() {
+        let too_many: Vec<String> = (0..65).map(|i| format!("pat_{i}")).collect();
+        let err = compile_regexes(&too_many, "--grep").unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGS");
+    }
+
+    #[test]
+    fn finalize_log_query_handles_extreme_context_and_byte_budgets_without_overflow() {
+        let now = Instant::now();
+        let events: Vec<StoredEvent> = (1u64..=10)
+            .map(|seq| {
+                let text = if seq == 5 {
+                    "needle match".to_string()
+                } else {
+                    format!("line {seq}")
+                };
+                let approx_bytes = text.len();
+                StoredEvent::Log(crate::observation::StoredLogEntry {
+                    seq,
+                    ts_ms: 1_700_000_000_000 + seq as i64,
+                    instant: now,
+                    service: "api".into(),
+                    pane: "api".into(),
+                    pane_id: "pane-1".into(),
+                    generation: 1,
+                    approx_bytes,
+                    payload: crate::observation::LogPayload::Text(text),
+                })
+            })
+            .collect();
+        let req = LogQueryRequest {
+            before_context: u32::MAX,
+            after_context: u32::MAX,
+            max_bytes: usize::MAX,
+            ..Default::default()
+        };
+        let grep = compile_regexes(&["needle".into()], "--grep").unwrap();
+        let resp = finalize_log_query(
+            &req,
+            "run-1".into(),
+            events,
+            &grep,
+            &[],
+            false,
+            10,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("extreme context and max_bytes must not overflow");
+        assert_eq!(resp.events.len(), 10);
     }
 }

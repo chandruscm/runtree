@@ -50,6 +50,7 @@ struct ManagedPane {
     stop_timeout_ms: u64,
     stop_requested: Arc<AtomicBool>,
     health_restart_requested: Arc<AtomicBool>,
+    restarting: bool,
     health_task: Option<tokio::task::JoinHandle<()>>,
     before_stop: Vec<runtree_protocol::TeardownHookSpec>,
     after_stop: Vec<runtree_protocol::TeardownHookSpec>,
@@ -962,6 +963,8 @@ impl PtyManager {
         );
 
         let can_restart = lim.action == runtree_protocol::LimitAction::Restart
+            && g.info.running
+            && !g.restarting
             && g.info.restart_count < g.max_restarts
             && !g.health_restart_requested.load(Ordering::SeqCst);
         let notice = match lim.action {
@@ -1020,7 +1023,10 @@ impl PtyManager {
             runtree_protocol::LimitAction::Warn => {}
             runtree_protocol::LimitAction::Restart => {
                 let pid = breach.pid;
-                let _ = tokio::task::spawn_blocking(move || cleanup_process_group_sync(pid)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    stop_process_group_graceful_sync(pid, StopSignal::SIGTERM, 500);
+                })
+                .await;
             }
             runtree_protocol::LimitAction::Stop => {
                 let pid = breach.pid;
@@ -1646,6 +1652,8 @@ impl PtyManager {
                                         g.info.last_health_error = Some(short_err.clone());
                                         let can_restart = reached
                                             && health_chk.action == HealthAction::Restart
+                                            && g.info.running
+                                            && !g.restarting
                                             && g.info.restart_count < max_restarts
                                             && !g.health_restart_requested.load(Ordering::SeqCst);
                                         if can_restart {
@@ -1697,14 +1705,17 @@ impl PtyManager {
                                 if trigger_restart {
                                     if let Some(pid) = target_pid {
                                         let _ = tokio::task::spawn_blocking(move || {
-                                            cleanup_process_group_sync(pid)
+                                            stop_process_group_graceful_sync(
+                                                pid,
+                                                StopSignal::SIGTERM,
+                                                500,
+                                            );
                                         })
                                         .await;
                                     }
                                     // Wait for the waiter thread to reap the old process and spawn its replacement
                                     // (`restart_count` advancing), so we never probe mid-respawn or double-trigger.
-                                    let wait_deadline =
-                                        tokio::time::Instant::now() + Duration::from_secs(5);
+                                    let wait_deadline = tokio_deadline_ms(5_000);
                                     loop {
                                         let (done_or_stopped, new_rc) = match mon_pane_arc.lock() {
                                             Ok(g) => (
@@ -1945,10 +1956,11 @@ impl PtyManager {
             limits: None,
             max_restarts,
             memory_limit_notified: false,
+            restarting: false,
         }));
 
         {
-            let mut map = self.panes.lock().expect("panes map lock");
+            let mut map = self.panes.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(pane_id.clone(), Arc::clone(&managed));
         }
 
@@ -1993,9 +2005,13 @@ impl PtyManager {
                 // publish the last bytes first, including any split secrets.
                 // Descendants can hold the slave PTY open after the child exits.
                 let _ = reader_drained.recv_timeout(Duration::from_millis(250));
-                if let Ok(mut g) = waiter_pane.lock() {
+                let reaped_pgid_opt = if let Ok(mut g) = waiter_pane.lock() {
                     g.finish_framing();
-                }
+                    g.restarting = true;
+                    g.info.pid
+                } else {
+                    None
+                };
                 if uptime >= STABLE_BOOT_WINDOW {
                     has_stabilized = true;
                 }
@@ -2065,6 +2081,22 @@ impl PtyManager {
                             }
                         }
 
+                        // Close the old PTY master/writer and clean up surviving members of the
+                        // reaped process group immediately — before the backoff sleep — so a later
+                        // stop or PID reuse during backoff can never signal an unrelated process.
+                        let old_pgid_opt = waiter_pane
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.master = None;
+                                g.writer = None;
+                                g.info.pid.take()
+                            })
+                            .or(reaped_pgid_opt);
+                        if let Some(old_pgid) = old_pgid_opt {
+                            cleanup_reaped_pgid_sync(old_pgid);
+                        }
+
                         // Interruptible backoff sleep so `runtree stop` exits immediately
                         let mut waited = 0u64;
                         while waited < backoff_ms && !stop_requested.load(Ordering::SeqCst) {
@@ -2074,20 +2106,10 @@ impl PtyManager {
                         }
 
                         if !stop_requested.load(Ordering::SeqCst) {
-                            // Terminate any surviving processes in the previous child's process group
-                            // and close the old PTY master/writer BEFORE launching a replacement, so
-                            // auto-restart never leaves duplicate watchers (`nest --watch`, `vite`).
-                            let (cur_cols, cur_rows, old_pid_opt) = waiter_pane
+                            let (cur_cols, cur_rows) = waiter_pane
                                 .lock()
-                                .map(|mut g| {
-                                    g.master = None;
-                                    g.writer = None;
-                                    (g.info.cols, g.info.rows, g.info.pid)
-                                })
-                                .unwrap_or((cols, rows, None));
-                            if let Some(old_pid) = old_pid_opt {
-                                cleanup_process_group_sync(old_pid);
-                            }
+                                .map(|g| (g.info.cols, g.info.rows))
+                                .unwrap_or((cols, rows));
                             match spawn_child_with_stdio(
                                 restart_stdio,
                                 &restart_launch,
@@ -2117,6 +2139,8 @@ impl PtyManager {
                                         g.info.last_health_error = None;
                                         g.info.telemetry = None;
                                         g.memory_limit_notified = false;
+                                        g.restarting = false;
+                                        g.health_restart_requested.store(false, Ordering::SeqCst);
                                         let new_gen = g.bump_generation();
                                         g.observation.record_lifecycle(
                                             &waiter_deployment,
@@ -2172,6 +2196,7 @@ impl PtyManager {
                 }
 
                 let pid_opt = if let Ok(mut g) = waiter_pane.lock() {
+                    g.restarting = false;
                     g.info.running = false;
                     g.info.exit_code = exit_code;
                     if let Some(h) = g.health_task.take() {
@@ -2188,9 +2213,9 @@ impl PtyManager {
                             None,
                         );
                     }
-                    g.info.pid
+                    g.info.pid.or(reaped_pgid_opt)
                 } else {
-                    None
+                    reaped_pgid_opt
                 };
                 if kind == PaneKind::Runner {
                     waiter_proxy.remove_route_by_pane(&waiter_pane_id);
@@ -2250,9 +2275,12 @@ impl PtyManager {
                 .collect()
         };
 
-        let service_deadline = req
-            .timeout_override_ms
-            .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        const MAX_STOP_OVERRIDE_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+        let service_deadline = req.timeout_override_ms.map(|ms| {
+            tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(ms.min(MAX_STOP_OVERRIDE_MS)))
+                .unwrap_or_else(tokio::time::Instant::now)
+        });
         let run_hooks = !req.force && !req.skip_hooks;
         if run_hooks && !before_stop.is_empty() {
             let before_deadline = service_deadline.map(|dl| {
@@ -2261,7 +2289,9 @@ impl PtyManager {
                 let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
                 let before_budget =
                     remaining.saturating_sub(Duration::from_millis(pane_reserve_ms));
-                tokio::time::Instant::now() + before_budget
+                tokio::time::Instant::now()
+                    .checked_add(before_budget)
+                    .unwrap_or_else(tokio::time::Instant::now)
             });
             execute_teardown_hooks(
                 &self.observation,
@@ -2770,11 +2800,23 @@ async fn execute_teardown_hooks(
     }
 }
 
+fn to_valid_pid(pid: u32) -> Option<Pid> {
+    let raw = i32::try_from(pid).ok()?;
+    (raw > 1).then(|| Pid::from_raw(raw))
+}
+
+fn tokio_deadline_ms(ms: u64) -> tokio::time::Instant {
+    const MAX_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+    tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(ms.min(MAX_MS)))
+        .unwrap_or_else(tokio::time::Instant::now)
+}
+
 fn pid_is_alive(pid: u32) -> bool {
-    if pid <= 1 {
+    let Some(p) = to_valid_pid(pid) else {
         return false;
-    }
-    match kill(Pid::from_raw(pid as i32), None) {
+    };
+    match kill(p, None) {
         Ok(()) => true,
         Err(nix::errno::Errno::EPERM) => true,
         Err(_) => false,
@@ -2782,10 +2824,10 @@ fn pid_is_alive(pid: u32) -> bool {
 }
 
 fn pgid_has_members(pgid: u32) -> bool {
-    if pgid <= 1 {
+    let Some(pg) = to_valid_pid(pgid) else {
         return false;
-    }
-    match killpg(Pid::from_raw(pgid as i32), None) {
+    };
+    match killpg(pg, None) {
         Ok(()) => true,
         Err(nix::errno::Errno::EPERM) => true,
         Err(_) => false,
@@ -2796,32 +2838,40 @@ fn signal_process_tree(root_pid: u32, tracked_pids: &BTreeSet<u32>, sig: Signal)
     let my_pid = std::process::id();
     let my_pgid = getpgrp().as_raw().max(0) as u32;
 
-    if root_pid > 1 && root_pid != my_pid && root_pid != my_pgid {
-        let _ = killpg(Pid::from_raw(root_pid as i32), sig);
+    if root_pid != my_pid
+        && root_pid != my_pgid
+        && let Some(pg) = to_valid_pid(root_pid)
+    {
+        let _ = killpg(pg, sig);
     }
 
     let mut distinct_pgids: BTreeSet<u32> = BTreeSet::new();
     for &p in tracked_pids {
-        if p <= 1 || p == my_pid {
+        if p == my_pid {
             continue;
         }
-        if let Ok(pg) = getpgid(Some(Pid::from_raw(p as i32))) {
+        let Some(pid_raw) = to_valid_pid(p) else {
+            continue;
+        };
+        if let Ok(pg) = getpgid(Some(pid_raw)) {
             let pg_u32 = pg.as_raw().max(0) as u32;
             if pg_u32 > 1 && pg_u32 != my_pgid && pg_u32 != root_pid {
                 distinct_pgids.insert(pg_u32);
             }
         }
-        let _ = kill(Pid::from_raw(p as i32), sig);
+        let _ = kill(pid_raw, sig);
     }
     for pg in distinct_pgids {
-        let _ = killpg(Pid::from_raw(pg as i32), sig);
+        if let Some(pg_raw) = to_valid_pid(pg) {
+            let _ = killpg(pg_raw, sig);
+        }
     }
 }
 
 fn stop_process_group_graceful_sync(old_pid: u32, stop_signal: StopSignal, stop_timeout_ms: u64) {
     let my_pid = std::process::id();
     let my_pgid = getpgrp().as_raw().max(0) as u32;
-    if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid {
+    if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid || to_valid_pid(old_pid).is_none() {
         return;
     }
     let root_alive = pid_is_alive(old_pid);
@@ -2847,7 +2897,9 @@ fn stop_process_group_graceful_sync(old_pid: u32, stop_signal: StopSignal, stop_
         StopSignal::SIGTERM => Signal::SIGTERM,
     };
     signal_process_tree(old_pid, &tracked, first_sig);
-    let deadline = Instant::now() + Duration::from_millis(stop_timeout_ms.clamp(250, 15_000));
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(stop_timeout_ms.clamp(250, 15_000)))
+        .unwrap_or_else(Instant::now);
     while Instant::now() < deadline && still_alive(&tracked) {
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -2856,44 +2908,30 @@ fn stop_process_group_graceful_sync(old_pid: u32, stop_signal: StopSignal, stop_
     }
 }
 
-fn cleanup_process_group_sync(old_pid: u32) {
+/// Cleans up surviving orphan members in a process group whose leader `old_pgid` has ALREADY been
+/// reaped by `wait_exit_code()`. Uses `killpg(old_pgid, ...)` ONLY — never probes or signals
+/// `old_pgid` as an individual PID, preventing collateral kills if the OS recycles that PID.
+fn cleanup_reaped_pgid_sync(old_pgid: u32) {
     let my_pid = std::process::id();
     let my_pgid = getpgrp().as_raw().max(0) as u32;
-    if old_pid <= 1 || old_pid == my_pid || old_pid == my_pgid {
+    if old_pgid == my_pid || old_pgid == my_pgid {
         return;
     }
-    let root_alive = pid_is_alive(old_pid);
-    if !pgid_has_members(old_pid) && !root_alive {
+    let Some(pg) = to_valid_pid(old_pgid) else {
         return;
-    }
-    let mut tracked = if root_alive {
-        let mut set = SystemProcessSnapshot::capture_descendants(&[old_pid]);
-        set.insert(old_pid);
-        set
-    } else {
-        BTreeSet::new()
     };
-    tracked.remove(&my_pid);
-    tracked.remove(&0);
-    tracked.remove(&1);
-
-    let still_alive =
-        |set: &BTreeSet<u32>| pgid_has_members(old_pid) || set.iter().any(|&p| pid_is_alive(p));
-
-    signal_process_tree(old_pid, &tracked, Signal::SIGTERM);
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while Instant::now() < deadline && still_alive(&tracked) {
+    if !pgid_has_members(old_pgid) {
+        return;
+    }
+    let _ = killpg(pg, Signal::SIGTERM);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(250))
+        .unwrap_or_else(Instant::now);
+    while Instant::now() < deadline && pgid_has_members(old_pgid) {
         std::thread::sleep(Duration::from_millis(25));
     }
-    if still_alive(&tracked) {
-        if pid_is_alive(old_pid) {
-            for p in SystemProcessSnapshot::capture_descendants(&[old_pid]) {
-                if p > 1 && p != my_pid {
-                    tracked.insert(p);
-                }
-            }
-        }
-        signal_process_tree(old_pid, &tracked, Signal::SIGKILL);
+    if pgid_has_members(old_pgid) {
+        let _ = killpg(pg, Signal::SIGKILL);
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -2965,17 +3003,24 @@ async fn stop_and_remove_pane_inner(
     }
 
     if let Some(pid) = pid_opt
-        && pid > 1
+        && to_valid_pid(pid).is_some()
         && (was_running || pgid_has_members(pid))
     {
-        // Snapshot full descendant PID tree BEFORE signaling so grandchildren that survive
-        // `pnpm` exiting (and get reparented to PID 1) or changed process groups are still reaped!
         let my_pid = std::process::id();
-        let mut tracked: BTreeSet<u32> =
-            tokio::task::spawn_blocking(move || SystemProcessSnapshot::capture_descendants(&[pid]))
-                .await
-                .unwrap_or_default();
-        tracked.insert(pid);
+        // Only snapshot descendants & track `pid` as an individual process if our direct child
+        // was still un-reaped (`was_running`); otherwise `pid` may already be recycled by the OS
+        // and we must only signal orphan members of the process group via `killpg`.
+        let mut tracked: BTreeSet<u32> = if was_running {
+            let mut set = tokio::task::spawn_blocking(move || {
+                SystemProcessSnapshot::capture_descendants(&[pid])
+            })
+            .await
+            .unwrap_or_default();
+            set.insert(pid);
+            set
+        } else {
+            BTreeSet::new()
+        };
         tracked.remove(&my_pid);
         tracked.remove(&0);
         tracked.remove(&1);
@@ -2983,7 +3028,7 @@ async fn stop_and_remove_pane_inner(
         if force {
             signal_process_tree(pid, &tracked, Signal::SIGKILL);
             let wait_ms = timeout_override_ms.map(|m| m.min(200)).unwrap_or(200);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            let deadline = tokio_deadline_ms(wait_ms);
             while tokio::time::Instant::now() < deadline
                 && tree_still_alive(&pane_arc, pid, &tracked)
             {
@@ -2994,19 +3039,20 @@ async fn stop_and_remove_pane_inner(
             // Sending SIGHUP terminates an idle debug shell in <5ms instead of burning a 3.4s timeout.
             signal_process_tree(pid, &tracked, Signal::SIGHUP);
             let hup_wait_ms = timeout_override_ms
-                .map(|m| ((m * 2) / 3).clamp(50, 500))
+                .map(|m| ((m.saturating_mul(2)) / 3).clamp(50, 500))
                 .unwrap_or(500);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(hup_wait_ms);
+            let deadline = tokio_deadline_ms(hup_wait_ms);
             while tokio::time::Instant::now() < deadline
                 && tree_still_alive(&pane_arc, pid, &tracked)
             {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if tree_still_alive(&pane_arc, pid, &tracked) {
-                if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                    SystemProcessSnapshot::capture_descendants(&[pid])
-                })
-                .await
+                if pane_arc.lock().map(|g| g.info.running).unwrap_or(false)
+                    && let Ok(extra) = tokio::task::spawn_blocking(move || {
+                        SystemProcessSnapshot::capture_descendants(&[pid])
+                    })
+                    .await
                 {
                     for p in extra {
                         if p > 1 && p != my_pid {
@@ -3018,8 +3064,7 @@ async fn stop_and_remove_pane_inner(
                 let kill_wait_ms = timeout_override_ms
                     .map(|m| m.saturating_sub(hup_wait_ms).clamp(50, 150))
                     .unwrap_or(150);
-                let kill_deadline =
-                    tokio::time::Instant::now() + Duration::from_millis(kill_wait_ms);
+                let kill_deadline = tokio_deadline_ms(kill_wait_ms);
                 while tokio::time::Instant::now() < kill_deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
@@ -3052,7 +3097,7 @@ async fn stop_and_remove_pane_inner(
             signal_process_tree(pid, &tracked, first_sig);
 
             if grace_wait_ms > 0 {
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_wait_ms);
+                let deadline = tokio_deadline_ms(grace_wait_ms);
                 while tokio::time::Instant::now() < deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
@@ -3061,10 +3106,11 @@ async fn stop_and_remove_pane_inner(
             }
 
             if term_wait_ms > 0 && tree_still_alive(&pane_arc, pid, &tracked) {
-                if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                    SystemProcessSnapshot::capture_descendants(&[pid])
-                })
-                .await
+                if pane_arc.lock().map(|g| g.info.running).unwrap_or(false)
+                    && let Ok(extra) = tokio::task::spawn_blocking(move || {
+                        SystemProcessSnapshot::capture_descendants(&[pid])
+                    })
+                    .await
                 {
                     for p in extra {
                         if p > 1 && p != my_pid {
@@ -3073,8 +3119,7 @@ async fn stop_and_remove_pane_inner(
                     }
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGTERM);
-                let term_deadline =
-                    tokio::time::Instant::now() + Duration::from_millis(term_wait_ms);
+                let term_deadline = tokio_deadline_ms(term_wait_ms);
                 while tokio::time::Instant::now() < term_deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
@@ -3082,10 +3127,11 @@ async fn stop_and_remove_pane_inner(
                 }
             }
             if tree_still_alive(&pane_arc, pid, &tracked) {
-                if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                    SystemProcessSnapshot::capture_descendants(&[pid])
-                })
-                .await
+                if pane_arc.lock().map(|g| g.info.running).unwrap_or(false)
+                    && let Ok(extra) = tokio::task::spawn_blocking(move || {
+                        SystemProcessSnapshot::capture_descendants(&[pid])
+                    })
+                    .await
                 {
                     for p in extra {
                         if p > 1 && p != my_pid {
@@ -3094,8 +3140,7 @@ async fn stop_and_remove_pane_inner(
                     }
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGKILL);
-                let kill_deadline =
-                    tokio::time::Instant::now() + Duration::from_millis(kill_wait_ms);
+                let kill_deadline = tokio_deadline_ms(kill_wait_ms);
                 while tokio::time::Instant::now() < kill_deadline
                     && tree_still_alive(&pane_arc, pid, &tracked)
                 {
@@ -3656,6 +3701,19 @@ mod tests {
         assert!(
             !pid_is_alive(pid),
             "stubborn process {pid} survived SIGKILL"
+        );
+    }
+
+    #[test]
+    fn to_valid_pid_rejects_special_and_overflow_pids() {
+        assert!(to_valid_pid(0).is_none());
+        assert!(to_valid_pid(1).is_none());
+        assert!(to_valid_pid(u32::MAX).is_none());
+        assert!(to_valid_pid((i32::MAX as u32) + 1).is_none());
+        assert_eq!(to_valid_pid(42).map(Pid::as_raw), Some(42));
+        assert_eq!(
+            to_valid_pid(i32::MAX as u32).map(Pid::as_raw),
+            Some(i32::MAX)
         );
     }
 }

@@ -77,13 +77,16 @@ impl OpLockManager {
         op: &str,
         wait_ms: u64,
     ) -> RuntreeResult<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        const MAX_LOCK_WAIT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_millis(wait_ms.min(MAX_LOCK_WAIT_MS)))
+            .unwrap_or_else(tokio::time::Instant::now);
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let blocker = {
-                let mut guard = self.locks.lock().expect("op locks mutex");
+                let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.get(key) {
                     None => {
                         guard.insert(
@@ -136,7 +139,7 @@ impl OpLockManager {
     pub fn release(&self, conn_id: u64, key: &str) {
         let mut removed = false;
         {
-            let mut guard = self.locks.lock().expect("op locks mutex");
+            let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             if guard
                 .get(key)
                 .map(|e| e.conn_id == conn_id)
@@ -153,7 +156,7 @@ impl OpLockManager {
 
     pub fn release_all_for_conn(&self, conn_id: u64) {
         let removed = {
-            let mut guard = self.locks.lock().expect("op locks mutex");
+            let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             let before = guard.len();
             guard.retain(|_, v| v.conn_id != conn_id);
             guard.len() != before
@@ -706,7 +709,16 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
                 ExitCode::GeneralError,
             )
         })?;
-    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        RuntreeError::new(
+            "DAEMON_LOCK_FAILED",
+            format!(
+                "Failed setting permissions on daemon lockfile {}: {e}",
+                lock_path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+    })?;
     let mut flock_guard = None;
     for attempt in 0..10 {
         match Flock::lock(lock_file, FlockArg::LockExclusiveNonblock) {
@@ -767,7 +779,17 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
             ExitCode::GeneralError,
         )
     })?;
-    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = fs::remove_file(&sock_path);
+        RuntreeError::new(
+            "DAEMON_BIND_FAILED",
+            format!(
+                "Failed setting permissions on daemon socket {}: {e}",
+                sock_path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+    })?;
     let bound_sock_id: Option<(u64, u64)> =
         fs::metadata(&sock_path).ok().map(|m| (m.dev(), m.ino()));
 
@@ -788,8 +810,11 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
             .mode(0o600)
             .open(&meta_tmp)
         {
-            if tmp_file.write_all(json.as_bytes()).is_ok() {
-                let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+            if tmp_file.write_all(json.as_bytes()).is_ok()
+                && tmp_file
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .is_ok()
+            {
                 drop(tmp_file);
                 if fs::rename(&meta_tmp, &meta_path).is_err() {
                     let _ = fs::remove_file(&meta_tmp);
@@ -942,8 +967,13 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
     // Consume the immediate initial tick
     watchdog_tick.tick().await;
 
+    const MAX_CONCURRENT_IPC_CONNS: usize = 256;
+    let ipc_conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
+    let expected_uid = nix::unistd::geteuid().as_raw();
+
     loop {
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
@@ -1114,11 +1144,23 @@ pub async fn run_daemon_server(version: String) -> RuntreeResult<()> {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let uid_ok = stream
+                            .peer_cred()
+                            .is_ok_and(|cred| cred.uid() == expected_uid);
+                        if !uid_ok {
+                            drop(stream);
+                            continue;
+                        }
+                        let Ok(ipc_permit) = Arc::clone(&ipc_conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let conn_ctx = Arc::clone(&ctx);
                         let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                         conn_ctx.active_connections.fetch_add(1, Ordering::Relaxed);
                         conn_ctx.touch_activity();
                         tokio::spawn(async move {
+                            let _ipc_permit = ipc_permit;
                             handle_connection(stream, conn_ctx, conn_id).await;
                         });
                     }
@@ -1537,10 +1579,15 @@ async fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>, conn_id: u64
                                     pid: None,
                                     exit_code: None,
                                 });
-                                let _ = tokio::time::timeout(
+                                match tokio::time::timeout(
                                     SUBSCRIBER_WRITE_TIMEOUT,
                                     write_frame(&mut writer_half, &done),
-                                ).await;
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    _ => break,
+                                }
                                 obs_stream = None;
                             }
                         }
@@ -1816,13 +1863,7 @@ async fn process_client_line(
         }
         RpcMethod::BeginStart { mut run } => {
             async {
-                if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
-                    return Err(RuntreeError::new(
-                        "INVALID_RUN_RECORD",
-                        "Run record scopes reference services absent from selections",
-                        ExitCode::InvalidArgs,
-                    ));
-                }
+                validate_run_record_services(&run)?;
                 let machine =
                     tokio::task::spawn_blocking(runtree_core::config::load_machine_config)
                         .await
@@ -1886,7 +1927,7 @@ async fn process_client_line(
             acquired_shared,
             launched_services,
         } => {
-            let mut pending = ctx.pending_starts.lock().unwrap();
+            let mut pending = ctx.pending_starts.lock().unwrap_or_else(|e| e.into_inner());
             match pending.get_mut(&key) {
                 Some(entry) if entry.token == token && !entry.cancelled => {
                     run.starting = true;
@@ -1932,7 +1973,7 @@ async fn process_client_line(
         }
         RpcMethod::CancelStart { key } => {
             let (resp, notify_token) = {
-                let mut pending = ctx.pending_starts.lock().unwrap();
+                let mut pending = ctx.pending_starts.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = pending.get_mut(&key) {
                     let was_active = !entry.cancelled;
                     entry.cancelled = true;
@@ -1969,7 +2010,7 @@ async fn process_client_line(
         } => ctx
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .check(&run_id, &subscription, reconcile)
             .map(|_| RpcResultData::Ok),
         RpcMethod::RecordRun {
@@ -1978,131 +2019,129 @@ async fn process_client_line(
             start_token,
             is_restart,
         } => {
-            if !run.scopes.keys().all(|k| run.selections.contains_key(k)) {
-                Err(RuntreeError::new(
-                    "INVALID_RUN_RECORD",
-                    "Run record scopes reference services absent from selections",
-                    ExitCode::InvalidArgs,
-                ))
-            } else {
-                // Fail fast on cancelled start or run-ID conflict before opening OS file watchers.
-                let precheck = {
-                    let runs = ctx.runs.lock().unwrap();
-                    let pending = ctx.pending_starts.lock().unwrap();
+            async {
+                validate_run_record_services(&run)?;
+                let is_new_run = {
+                    let runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+                    !runs.contains_key(&run.key)
+                };
+                let max_active_runs = if is_new_run {
+                    tokio::task::spawn_blocking(runtree_core::config::load_machine_config)
+                        .await
+                        .map_err(|e| {
+                            RuntreeError::new(
+                                "INTERNAL_ERROR",
+                                format!("Failed loading machine config: {e}"),
+                                ExitCode::GeneralError,
+                            )
+                        })??
+                        .max_active_runs
+                } else {
+                    None
+                };
+                // Fail fast on cancelled start, run-ID conflict, or active-run limit before opening OS file watchers.
+                {
+                    let runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+                    let pending = ctx.pending_starts.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(tok) = start_token
                         && !pending
                             .get(&run.key)
                             .is_some_and(|entry| entry.token == tok && !entry.cancelled)
                     {
-                        Err(RuntreeError::new(
+                        return Err(RuntreeError::new(
                             "START_CANCELLED",
                             "Start operation was cancelled",
                             ExitCode::Conflict,
-                        ))
-                    } else if runs.values().any(|r| r.id == run.id && r.key != run.key) {
-                        Err(RuntreeError::new(
+                        ));
+                    }
+                    if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+                        return Err(RuntreeError::new(
                             "RUN_ID_CONFLICT",
                             "The run ID is already in use",
                             ExitCode::Conflict,
-                        ))
-                    } else {
-                        Ok(())
+                        ));
                     }
-                };
-                match precheck {
-                    Err(e) => Err(e),
-                    Ok(()) => {
-                        // Prepare native `notify` watchers off-lock inside `spawn_blocking` so recursive
-                        // directory watches never block Tokio workers or hold daemon state mutexes.
-                        let prepared_subs = match subscriptions {
-                            Some(specs) => {
-                                let need_watcher = {
-                                    let workers = ctx.workers.lock().unwrap();
-                                    workers.plan_updates(&run.id, &specs)
-                                };
-                                match need_watcher {
-                                    Ok(flags) => {
-                                        crate::triggers::prepare_subscriptions(specs, flags)
-                                            .await
-                                            .map(Some)
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            None => Ok(None),
-                        };
-                        match prepared_subs {
-                            Err(e) => Err(e),
-                            Ok(prepared_subs) => {
-                                let mut runs = ctx.runs.lock().unwrap();
-                                let mut pending = ctx.pending_starts.lock().unwrap();
-                                if let Some(tok) = start_token
-                                    && !pending
-                                        .get(&run.key)
-                                        .is_some_and(|entry| entry.token == tok && !entry.cancelled)
-                                {
-                                    Err(RuntreeError::new(
-                                        "START_CANCELLED",
-                                        "Start operation was cancelled",
-                                        ExitCode::Conflict,
-                                    ))
-                                } else if runs.values().any(|r| r.id == run.id && r.key != run.key)
-                                {
-                                    Err(RuntreeError::new(
-                                        "RUN_ID_CONFLICT",
-                                        "The run ID is already in use",
-                                        ExitCode::Conflict,
-                                    ))
-                                } else {
-                                    run.starting = false;
-                                    run.tasks.clear();
-                                    ctx.workers
-                                        .lock()
-                                        .unwrap()
-                                        .apply_prepared(&run, prepared_subs)
-                                        .map(|()| {
-                                            if start_token.is_some() {
-                                                pending.remove(&run.key);
-                                            }
-                                            ctx.observation
-                                                .clear_rollback_archive(&run.key, Some(&run.id));
-                                            if start_token.is_some() || is_restart {
-                                                ctx.observation.record_lifecycle(
-                                                    &run.key,
-                                                    None,
-                                                    None,
-                                                    if is_restart {
-                                                        "restarted"
-                                                    } else {
-                                                        "started"
-                                                    }
-                                                    .into(),
-                                                    None,
-                                                    None,
-                                                );
-                                                ctx.observation.set_mark(
-                                                    &run.key,
-                                                    if is_restart {
-                                                        "last-restart"
-                                                    } else {
-                                                        "last-start"
-                                                    }
-                                                    .into(),
-                                                    None,
-                                                    true,
-                                                );
-                                            }
-                                            ctx.touch_run_activity(&run.key);
-                                            runs.insert(run.key.clone(), run);
-                                            ctx.notify_state_changed();
-                                            RpcResultData::Ok
-                                        })
-                                }
-                            }
-                        }
+                    if let Some(max) = max_active_runs
+                        && !runs.contains_key(&run.key)
+                    {
+                        check_active_run_limit(max, &run.key, &runs, &pending)?;
                     }
                 }
+                // Prepare native `notify` watchers off-lock inside `spawn_blocking` so recursive
+                // directory watches never block Tokio workers or hold daemon state mutexes.
+                let prepared_subs = match subscriptions {
+                    Some(specs) => {
+                        let flags = {
+                            let workers = ctx.workers.lock().unwrap_or_else(|e| e.into_inner());
+                            workers.plan_updates(&run.id, &specs)?
+                        };
+                        Some(crate::triggers::prepare_subscriptions(specs, flags).await?)
+                    }
+                    None => None,
+                };
+                let mut runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending = ctx.pending_starts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tok) = start_token
+                    && !pending
+                        .get(&run.key)
+                        .is_some_and(|entry| entry.token == tok && !entry.cancelled)
+                {
+                    return Err(RuntreeError::new(
+                        "START_CANCELLED",
+                        "Start operation was cancelled",
+                        ExitCode::Conflict,
+                    ));
+                }
+                if runs.values().any(|r| r.id == run.id && r.key != run.key) {
+                    return Err(RuntreeError::new(
+                        "RUN_ID_CONFLICT",
+                        "The run ID is already in use",
+                        ExitCode::Conflict,
+                    ));
+                }
+                if let Some(max) = max_active_runs
+                    && !runs.contains_key(&run.key)
+                {
+                    check_active_run_limit(max, &run.key, &runs, &pending)?;
+                }
+                run.starting = false;
+                run.tasks.clear();
+                ctx.workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_prepared(&run, prepared_subs)?;
+                if start_token.is_some() {
+                    pending.remove(&run.key);
+                }
+                ctx.observation
+                    .clear_rollback_archive(&run.key, Some(&run.id));
+                if start_token.is_some() || is_restart {
+                    ctx.observation.record_lifecycle(
+                        &run.key,
+                        None,
+                        None,
+                        if is_restart { "restarted" } else { "started" }.into(),
+                        None,
+                        None,
+                    );
+                    ctx.observation.set_mark(
+                        &run.key,
+                        if is_restart {
+                            "last-restart"
+                        } else {
+                            "last-start"
+                        }
+                        .into(),
+                        None,
+                        true,
+                    );
+                }
+                ctx.touch_run_activity(&run.key);
+                runs.insert(run.key.clone(), run);
+                ctx.notify_state_changed();
+                Ok(RpcResultData::Ok)
             }
+            .await
         }
         RpcMethod::RecordVerify {
             key,
@@ -3121,6 +3160,19 @@ async fn process_client_line(
     true
 }
 
+fn validate_run_record_services(run: &runtree_protocol::RunRecord) -> RuntreeResult<()> {
+    if !run.scopes.keys().all(|k| run.selections.contains_key(k))
+        || !run.origins.keys().all(|k| run.selections.contains_key(k))
+    {
+        return Err(RuntreeError::new(
+            "INVALID_RUN_RECORD",
+            "Run record scopes or origins reference services absent from selections",
+            ExitCode::InvalidArgs,
+        ));
+    }
+    Ok(())
+}
+
 fn check_active_run_limit(
     max: usize,
     run_key: &runtree_protocol::DeploymentKey,
@@ -4077,5 +4129,37 @@ mod tests {
                 "StreamWatchGuard must prevent stop_idle_run from reaping active wait loop"
             );
         }
+    }
+
+    #[test]
+    fn validate_run_record_rejects_origins_or_scopes_absent_from_selections() {
+        let mut run = sample_run("bad-origins", "/repo-o", "/repo-o", "main");
+        validate_run_record_services(&run).expect("valid run record should pass");
+
+        run.origins.insert("ghost".into(), ServiceOrigin::External);
+        let err = validate_run_record_services(&run).unwrap_err();
+        assert_eq!(err.code, "INVALID_RUN_RECORD");
+
+        run.origins.remove("ghost");
+        run.scopes.insert("ghost".into(), ServiceScope::Run);
+        let err = validate_run_record_services(&run).unwrap_err();
+        assert_eq!(err.code, "INVALID_RUN_RECORD");
+    }
+
+    #[test]
+    fn check_active_run_limit_blocks_new_run_at_cap_but_allows_existing_key() {
+        let existing = sample_run("run-1", "/repo-l", "/repo-l", "main");
+        let incoming = sample_run("run-2", "/repo-l", "/repo-l-wt", "feat");
+        let mut runs = BTreeMap::new();
+        runs.insert(existing.key.clone(), existing.clone());
+        let pending = BTreeMap::new();
+
+        // Updating an already-active key is allowed even at cap=1.
+        check_active_run_limit(1, &existing.key, &runs, &pending)
+            .expect("existing run should pass limit check");
+
+        // Adding a distinct new run at cap=1 is rejected with ACTIVE_RUN_LIMIT.
+        let err = check_active_run_limit(1, &incoming.key, &runs, &pending).unwrap_err();
+        assert_eq!(err.code, "ACTIVE_RUN_LIMIT_REACHED");
     }
 }

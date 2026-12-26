@@ -47,10 +47,13 @@ pub enum DaemonConnectProbe {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
         return false;
     }
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) {
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
         Ok(()) => true,
         Err(nix::errno::Errno::EPERM) => true,
         Err(_) => false,
@@ -1068,9 +1071,12 @@ impl DaemonClient {
 }
 
 fn terminate_spawned_daemon(pid: u32) {
-    if pid > 1 && pid != std::process::id() {
+    if let Ok(raw) = i32::try_from(pid)
+        && raw > 1
+        && pid != std::process::id()
+    {
         let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
+            nix::unistd::Pid::from_raw(raw),
             nix::sys::signal::Signal::SIGTERM,
         );
     }
