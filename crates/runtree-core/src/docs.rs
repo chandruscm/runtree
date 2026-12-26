@@ -569,8 +569,10 @@ They are rejected in repository `runtree.yaml` and personal `runtree.local.yaml`
 bypassed by `--yes`, `--config`, or `--state-dir`/`RUNTREE_HOME`:
 
 - `policy.confirmMode`: `allow-yes` (default), `tty-only` (requires an interactive terminal prompt
-  even when `--yes` is supplied), or `deny-all` (blocks all `confirm: true` environments, contexts
-  and tasks).
+  even when `--yes` is supplied), or `deny-all` (blocks all `confirm: true` environments, contexts,
+  tasks, and `--dry-run` previews that would evaluate `envCommand`). Confirmation rules apply before
+  evaluating `envCommand`, tasks, hooks, shells, remote logs, unstarted verification checks, and
+  `env --reveal` (`--yes` is supported on `shell`, `env`, `verify`, and `logs` under `allow-yes`).
 - `limits.maxActiveRuns` and `limits.idleTimeout` (for example `2h`; proxy traffic counts as activity).
 - `runtime.allowExternalReuse: false` prohibits `reuseExternal` borrowing across the machine
   (`--no-external-reuse` also disables it per invocation).
@@ -1331,13 +1333,13 @@ evaluates secret commands. Use `--id` whenever several runs could match.
 | `runtree daemon default-route --id ID` | Retarget fallback reverse-proxy traffic to an active run (`--clear` resets it). |
 | `runtree url SERVICE --id ID` | Print a live URL. Use `open --list` to inspect links. |
 | `runtree logs --summary --id ID --text` | One-call factual overview of service states, log rates, on-demand remote log providers (`onDemandLogs`), and proxy errors. |
-| `runtree logs [SERVICES...] --id ID --text` | Compact redacted logs with `--after`, `--since-mark`, `--between`, `--around-seq`, `--exclude`, `--grep -B/-A/-C`, `--count`, `--request-id`, `--wait-for`, `--plain`, or `-f --json` (NDJSON). Explicitly naming a `url:` service runs its on-demand `logs:` hook. |
+| `runtree logs [SERVICES...] --id ID --text` | Compact redacted logs with `--after`, `--since-mark`, `--between`, `--around-seq`, `--exclude`, `--grep -B/-A/-C`, `--count`, `--request-id`, `--wait-for`, `--plain`, or `-f --json` (NDJSON). Explicitly naming a `url:` service runs its on-demand `logs:` hook (`--yes` if confirmation is required). |
 | `runtree logs mark [NAME] --id ID` | Stamp a named checkpoint cursor (`logs marks` lists explicit and automatic marks). |
 | `runtree traffic [SERVICE] --id ID --errors --text` | Inspect or stream (`-f`) proxied HTTP requests (`X-Request-Id`, W3C `traceparent`/`Server-Timing`), excluding background probes unless `--include-probes` is passed. |
-| `runtree env SERVICE --id ID --explain KEY --json` | Reconstruct an input with live or planned route bindings. |
+| `runtree env SERVICE --id ID --explain KEY --json` | Reconstruct an input with live or planned route bindings (`--reveal`, `--yes`). |
 | `runtree exec -s SERVICE --id ID --capture-logs all -- ./inspect` | Run in service context; `--capture-logs` brackets the command with redacted service and proxy log deltas (`--settle`/`--max-settle`, `--only-stderr` on piped exec). |
-| `runtree shell SERVICE --id ID` | Open an interactive shell. `attach` focuses a pane; `--raw` attaches directly. |
-| `runtree verify --id ID --compact --json` | Re-run smoke checks (use `--check ID` for one check; HTTP failures include echoed `requestId`). |
+| `runtree shell SERVICE --id ID` | Open an interactive shell (`--yes`). `attach` focuses a pane; `--raw` attaches directly. |
+| `runtree verify --id ID --compact --json` | Re-run smoke checks (use `--check ID` for one check, `--yes` for unstarted selections that require confirmation; HTTP failures include echoed `requestId`). |
 | `runtree restart SERVICE --id ID --compact --json` | Restart a managed service. Omit SERVICE for a full restart (`tasks`). |
 | `runtree stop --id ID --compact --json` | Release one run. `stop --all` uses recorded ownership across this repository. |
 | `runtree ci [SVC=ENV...] [-- <CMD...>]` | Atomic hermetic ephemeral CI run: start, verify, optional command, redacted artifacts, bounded teardown. |
