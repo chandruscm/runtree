@@ -205,15 +205,46 @@ impl Shape {
     // Reconstruct from the authored tree, never from a previous merged result.
     // In particular a returned object is opaque, even if it looks templated.
     fn render(&self, buffer: &ExportBuffers) -> Value {
+        self.render_bounded(buffer, 0).unwrap_or(Value::Null)
+    }
+
+    fn render_bounded(
+        &self,
+        buffer: &ExportBuffers,
+        depth: usize,
+    ) -> runtree_protocol::RuntreeResult<Value> {
+        if depth > crate::resolver::MAX_COMPOSED_JSON_DEPTH {
+            return Err(crate::resolver::json_depth_limit_error());
+        }
         match self {
-            Self::Leaf(path) => buffer.0.get(path).cloned().unwrap_or_default(),
-            Self::Array(items) => items.iter().map(|child| child.render(buffer)).collect(),
-            Self::Object(entries) => entries
-                .iter()
-                .filter_map(|(key, child)| {
-                    Some((key.get(buffer)?.to_owned(), child.render(buffer)))
-                })
-                .collect(),
+            Self::Leaf(path) => {
+                let val = buffer.0.get(path).cloned().unwrap_or_default();
+                if depth + crate::resolver::json_value_depth(&val)
+                    > crate::resolver::MAX_COMPOSED_JSON_DEPTH
+                {
+                    crate::resolver::drop_json_value(val);
+                    return Err(crate::resolver::json_depth_limit_error());
+                }
+                Ok(val)
+            }
+            Self::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for child in items {
+                    out.push(child.render_bounded(buffer, depth + 1)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Self::Object(entries) => {
+                let mut out = serde_json::Map::with_capacity(entries.len());
+                for (key, child) in entries {
+                    let Some(k) = key.get(buffer) else {
+                        continue;
+                    };
+                    let v = child.render_bounded(buffer, depth + 1)?;
+                    out.insert(k.to_owned(), v);
+                }
+                Ok(Value::Object(out))
+            }
         }
     }
 }
@@ -326,6 +357,14 @@ pub(crate) use runtree_protocol::ExportTaint;
 #[derive(Default)]
 pub(crate) struct ExportBuffers(BTreeMap<String, Value>, BTreeMap<String, ExportTaint>);
 
+impl Drop for ExportBuffers {
+    fn drop(&mut self) {
+        for (_, val) in std::mem::take(&mut self.0) {
+            crate::resolver::drop_json_value(val);
+        }
+    }
+}
+
 impl Shape {
     fn render_taint(&self, buffer: &ExportBuffers) -> ExportTaint {
         match self {
@@ -385,8 +424,8 @@ impl ExportBuffers {
         path: &str,
         exports: &mut BTreeMap<String, Value>,
         value: Value,
-    ) {
-        self.publish_with_taint(fields, step, path, exports, value, ExportTaint::Clean, None);
+    ) -> runtree_protocol::RuntreeResult<()> {
+        self.publish_with_taint(fields, step, path, exports, value, ExportTaint::Clean, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -399,10 +438,14 @@ impl ExportBuffers {
         value: Value,
         taint: ExportTaint,
         export_taints: Option<&mut BTreeMap<String, ExportTaint>>,
-    ) {
+    ) -> runtree_protocol::RuntreeResult<()> {
         let ValueStep::Export { id, key, .. } = step else {
             unreachable!()
         };
+        if crate::resolver::json_value_depth(&value) > crate::resolver::MAX_COMPOSED_JSON_DEPTH {
+            crate::resolver::drop_json_value(value);
+            return Err(crate::resolver::json_depth_limit_error().with_detail("field", path.into()));
+        }
         self.0.insert(path.into(), value);
         if taint.is_tainted() {
             self.1.insert(path.into(), taint);
@@ -410,13 +453,18 @@ impl ExportBuffers {
             self.1.remove(path);
         }
         let shapes = &fields.0[&format!("services.{id}.exports.{key}")];
-        let mut result = shapes[0].render(self);
+        let mut result = shapes[0]
+            .render_bounded(self, 0)
+            .map_err(|err| err.with_detail("field", path.into()))?;
         let mut result_taint = shapes[0].render_taint(self);
         if let Some(patch) = shapes.get(1) {
-            let patch_val = patch.render(self);
+            let patch_val = patch
+                .render_bounded(self, 0)
+                .map_err(|err| err.with_detail("field", path.into()))?;
             let patch_taint = patch.render_taint(self);
             result_taint.merge_patch(&result, &patch_val, patch_taint);
-            crate::resolver::json_merge_patch(&mut result, patch_val);
+            crate::resolver::json_merge_patch(&mut result, patch_val)
+                .map_err(|err| err.with_detail("field", path.into()))?;
         }
         exports.insert(key.clone(), result);
         if let Some(taints) = export_taints {
@@ -426,5 +474,6 @@ impl ExportBuffers {
                 taints.remove(key);
             }
         }
+        Ok(())
     }
 }

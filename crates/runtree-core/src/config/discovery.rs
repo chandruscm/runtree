@@ -1,5 +1,5 @@
 use super::machine::EffectiveMachineConfig;
-use super::{LoadedConfig, Source, diagnostics, find_config_file, parse_config_value};
+use super::{LoadedConfig, Source, diagnostics, find_config_file, parse_config_file};
 use crate::paths::{personal_config_path, system_machine_config_path, user_machine_config_path};
 use runtree_protocol::{ConfigMode, ConfirmMode, ExitCode, RuntreeError, RuntreeResult};
 use serde::Serialize;
@@ -286,8 +286,8 @@ impl ConfigPaths {
         {
             return Ok((selected, None));
         }
-        crate::paths::check_personal_path(&self.personal)?;
-        let (mut raw, source) = parse_config_value(&self.personal)?;
+        let file = crate::paths::open_personal_file_secure(&self.personal)?;
+        let (mut raw, source) = parse_config_file(&self.personal, file)?;
         let mode = raw.as_object_mut().and_then(|o| o.remove("configMode"));
         let mode = mode
             .map(serde_json::from_value::<ConfigMode>)

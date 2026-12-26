@@ -215,18 +215,30 @@ impl RuntreeConfig {
         for (idx, rel) in self.worktree.clone.iter().enumerate() {
             let trimmed = rel.trim();
             let p = std::path::Path::new(trimmed);
-            let is_git_meta =
-                trimmed == ".git" || trimmed.starts_with(".git/") || trimmed.starts_with("./.git/");
-            if trimmed.is_empty()
-                || is_git_meta
-                || p.is_absolute()
-                || p.components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            let mut normal_count = 0usize;
+            let mut has_forbidden_component = false;
+            for comp in p.components() {
+                match comp {
+                    std::path::Component::Normal(seg) => {
+                        normal_count += 1;
+                        if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                            has_forbidden_component = true;
+                        }
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {
+                        has_forbidden_component = true;
+                    }
+                }
+            }
+            if trimmed.is_empty() || p.is_absolute() || normal_count == 0 || has_forbidden_component
             {
                 return Err(RuntreeError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "worktree.clone[{idx}] must be a relative path inside the repository (no `.git`, leading `/` or `..`)"
+                        "worktree.clone[{idx}] must be a relative path inside the repository (no `.`, `.git`, leading `/` or `..`)"
                     ),
                     ExitCode::InvalidArgs,
                 ));
@@ -270,6 +282,7 @@ impl RuntreeConfig {
                     return Err(invalid(format!("services.{svc_id}.environments has an invalid environment name"))
                         .with_hint("Use 1–64 letters, digits, dots, underscores or hyphens, starting with a letter or digit."));
                 }
+                validate_checkout_relative_dir(&svc.dir, &format!("{path}.dir"))?;
                 if managed && svc.url.is_some() {
                     return Err(invalid(format!("{path}: command and url are mutually exclusive"))
                         .with_detail("field", format!("{path}.url").into())
@@ -708,6 +721,7 @@ impl RuntreeConfig {
                     ExitCode::InvalidArgs,
                 ));
             }
+            validate_checkout_relative_dir(&task.dir, &format!("tasks.{task_id}.dir"))?;
             if (task.command.is_some() && task.file.is_some())
                 || (task.command.is_none() && task.file.is_none())
                 || task.command.as_deref().is_some_and(|c| c.trim().is_empty())
@@ -974,6 +988,31 @@ fn validate_env_command(cfg: &EnvCommandConfig, path: &str) -> RuntreeResult<()>
     Ok(())
 }
 
+fn validate_checkout_relative_dir(dir: &str, field: &str) -> RuntreeResult<()> {
+    let trimmed = dir.trim();
+    let p = std::path::Path::new(trimmed);
+    if trimmed.is_empty()
+        || p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!("{field} must be a relative path inside the checkout (no leading `/` or `..`)"),
+            ExitCode::InvalidArgs,
+        )
+        .with_detail("field", field.into())
+        .with_hint("Use a relative subdirectory inside the checkout (for example `.` or `scripts`), or omit `dir`."));
+    }
+    Ok(())
+}
+
 fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<()> {
     if let Some(cmd) = cfg.command()
         && cmd.trim().is_empty()
@@ -1020,21 +1059,7 @@ fn validate_service_logs(cfg: &ServiceLogsConfig, path: &str) -> RuntreeResult<(
         .with_hint("Provide an interpreter command such as `/bin/sh -c`, or omit `shell` to use the default."));
     }
     if let Some(dir) = cfg.dir() {
-        let trimmed = dir.trim();
-        let p = std::path::Path::new(trimmed);
-        if trimmed.is_empty()
-            || p.is_absolute()
-            || p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(RuntreeError::new(
-                "CONFIG_INVALID",
-                format!("{path}.dir must be a relative path inside the checkout (no leading `/` or `..`)"),
-                ExitCode::InvalidArgs,
-            )
-            .with_detail("field", format!("{path}.dir").into())
-            .with_hint("Use a relative subdirectory inside the checkout (for example `.` or `scripts`), or omit `dir`."));
-        }
+        validate_checkout_relative_dir(dir, &format!("{path}.dir"))?;
     }
     let timeout_ms = duration_at(cfg.timeout(), &format!("{path}.timeout"))?;
     if timeout_ms == 0 {

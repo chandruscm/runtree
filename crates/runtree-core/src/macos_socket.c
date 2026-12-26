@@ -6,7 +6,9 @@
 #include <string.h>
 
 int runtree_tcp_listener_info(int pid, int fd, int *out_family, uint8_t out_addr[16]) {
-    struct socket_fdinfo info;
+    if (pid <= 0 || fd < 0)
+        return -1;
+    struct socket_fdinfo info = {0};
     if (proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != sizeof(info))
         return -1;
     if (info.psi.soi_kind != SOCKINFO_TCP)

@@ -1975,3 +1975,133 @@ services:
     assert!(both_guide.contains("onDemandLogs"));
     assert!(both_guide.contains("runtree logs SERVICE --id ID --since 5m --text"));
 }
+
+#[test]
+fn single_pass_interpolation_blocks_second_order_injection_and_caps_expansion_and_json_depth() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // 1. Untrusted runtime values (git branch name, env values, exports) must NEVER be re-scanned
+    //    for `${VAR}` or `{{ ... }}`, while authored defaults (`${VAR:-{{ worktree.slug }}}`) still work.
+    let yaml = r#"
+version: 1
+project: sec-interp
+services:
+  provider:
+    environments:
+      local:
+        exports:
+          secretVal: "top-secret-token-value"
+          untrustedBranch: "{{ worktree.branch }}"
+  app:
+    environments:
+      local:
+        command: "./app"
+        dependsOn: [provider]
+        env:
+          SECRET_HOST_VAL: "should-not-leak-via-branch"
+          FROM_BRANCH: "{{ worktree.branch }}"
+          FROM_EXPORT: "{{ services.provider.exports.untrustedBranch }}"
+          FROM_COALESCE_RUNTIME: "{{ services.provider?.exports.untrustedBranch ?? 'fallback' }}"
+          FROM_COALESCE_LITERAL: "{{ services.absent?.origin ?? '${FALLBACK_VAL:-lit-ok}' }}"
+          FROM_AUTHORED_DEFAULT: "${UNSET_VAR:-{{ worktree.slug }}}"
+          ESCAPED_LITERAL: "$${SECRET_HOST_VAL}"
+  absent:
+    environments:
+      local:
+        exports:
+          x: "y"
+"#;
+    let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    cfg.validate().unwrap();
+    let hostile_branch = "feat/${SECRET_HOST_VAL}-{{ services.provider.exports.secretVal }}";
+    let wt = WorktreeInfo {
+        path: root.to_string_lossy().into(),
+        head: "abc".into(),
+        branch: Some(hostile_branch.into()),
+        slug: "feat-safe".into(),
+        is_main: true,
+        is_detached: false,
+        is_locked: false,
+        is_prunable: false,
+        origin: AgentOrigin::Main,
+    };
+    let resolved = resolver::resolve_inputs(
+        &cfg,
+        &wt,
+        "provider=local,app=local",
+        &wt.path,
+        &resolver::ResolveOptions::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let app = resolved.services.iter().find(|s| s.id == "app").unwrap();
+    assert_eq!(app.env["FROM_BRANCH"], hostile_branch);
+    assert_eq!(app.env["FROM_EXPORT"], hostile_branch);
+    assert_eq!(app.env["FROM_COALESCE_RUNTIME"], hostile_branch);
+    assert_eq!(app.env["FROM_COALESCE_LITERAL"], "lit-ok");
+    assert_eq!(app.env["FROM_AUTHORED_DEFAULT"], "feat-safe");
+    assert_eq!(app.env["ESCAPED_LITERAL"], "${SECRET_HOST_VAL}");
+
+    // 2. Exponential ("billion laughs") string expansion must hit TEMPLATE_EXPANSION_LIMIT cleanly.
+    let mut bomb_yaml = String::from(
+        "version: 1\nproject: bomb\nservices:\n  s0:\n    environments:\n      local:\n        exports:\n          v: \"",
+    );
+    bomb_yaml.push_str(&"A".repeat(1024));
+    bomb_yaml.push_str("\"\n");
+    for i in 1..=12 {
+        let prev = i - 1;
+        bomb_yaml.push_str(&format!(
+            "  s{i}:\n    environments:\n      local:\n        exports:\n          v: \"{{{{ services.s{prev}.exports.v }}}}{{{{ services.s{prev}.exports.v }}}}\"\n"
+        ));
+    }
+    let bomb_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(&bomb_yaml).unwrap();
+    let sel = (0..=12)
+        .map(|i| format!("s{i}=local"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let err = resolver::resolve_inputs(
+        &bomb_cfg,
+        &wt,
+        &sel,
+        &wt.path,
+        &resolver::ResolveOptions::default(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "TEMPLATE_EXPANSION_LIMIT", "err: {err:?}");
+
+    // 3. Chained deep JSON exports exceeding MAX_COMPOSED_JSON_DEPTH (64) must fail cleanly instead
+    //    of causing stack overflow on render or drop.
+    let mut deep_yaml = String::from(
+        "version: 1\nproject: deepjson\nservices:\n  d0:\n    environments:\n      local:\n        exports:\n          v:\n            a:\n              b:\n                c: \"leaf\"\n",
+    );
+    for i in 1..=25 {
+        let prev = i - 1;
+        deep_yaml.push_str(&format!(
+            "  d{i}:\n    environments:\n      local:\n        exports:\n          v:\n            n1:\n              n2:\n                n3: \"{{{{ services.d{prev}.exports.v }}}}\"\n"
+        ));
+    }
+    let deep_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(&deep_yaml).unwrap();
+    let deep_sel = (0..=25)
+        .map(|i| format!("d{i}=local"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let err = resolver::resolve_inputs(
+        &deep_cfg,
+        &wt,
+        &deep_sel,
+        &wt.path,
+        &resolver::ResolveOptions::default(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "CONFIG_INVALID", "err: {err:?}");
+    assert!(
+        err.message.contains("maximum nesting depth"),
+        "err: {err:?}"
+    );
+}

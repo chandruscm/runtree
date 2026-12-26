@@ -151,56 +151,66 @@ fn map_state_dir_io_error(dir: &Path, err: std::io::Error) -> RuntreeError {
 /// Ensures `dir` exists, is not a symlink, is owned by the current UID, and has mode `0o700`.
 pub fn ensure_secure_dir(dir: &Path) -> RuntreeResult<()> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(RuntreeError::new(
-                    "INSECURE_PATH",
-                    format!(
-                        "Refusing to use symlinked state directory: {}",
-                        dir.display()
-                    ),
-                    ExitCode::GeneralError,
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(RuntreeError::new(
-                    "INSECURE_PATH",
-                    format!("Expected directory at {}", dir.display()),
-                    ExitCode::GeneralError,
-                ));
-            }
-            let my_uid = nix::unistd::geteuid().as_raw();
-            if meta.uid() != my_uid {
-                return Err(RuntreeError::new(
-                    "INSECURE_PATH",
-                    format!(
-                        "State directory {} is owned by uid {}, expected {}",
-                        dir.display(),
-                        meta.uid(),
-                        my_uid
-                    ),
-                    ExitCode::GeneralError,
-                ));
-            }
-            // Verify we can actually update/write in the directory (macOS sandboxes can allow stat but block writes)
-            if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                && e.kind() == std::io::ErrorKind::PermissionDenied
-            {
-                return Err(map_state_dir_io_error(dir, e));
-            }
-            Ok(())
-        }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
                 .map_err(|ce| map_state_dir_io_error(dir, ce))?;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            Ok(())
         }
-        Err(e) => Err(map_state_dir_io_error(dir, e)),
+        Err(e) => return Err(map_state_dir_io_error(dir, e)),
     }
+    let meta = fs::symlink_metadata(dir).map_err(|e| map_state_dir_io_error(dir, e))?;
+    if meta.file_type().is_symlink() {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!(
+                "Refusing to use symlinked state directory: {}",
+                dir.display()
+            ),
+            ExitCode::GeneralError,
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!("Expected directory at {}", dir.display()),
+            ExitCode::GeneralError,
+        ));
+    }
+    let my_uid = nix::unistd::geteuid().as_raw();
+    if meta.uid() != my_uid {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!(
+                "State directory {} is owned by uid {}, expected {}",
+                dir.display(),
+                meta.uid(),
+                my_uid
+            ),
+            ExitCode::GeneralError,
+        ));
+    }
+    // Verify we can enforce 0o700 and re-verify permissions after chmod.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| map_state_dir_io_error(dir, e))?;
+    let after = fs::symlink_metadata(dir).map_err(|e| map_state_dir_io_error(dir, e))?;
+    if after.file_type().is_symlink()
+        || !after.is_dir()
+        || after.uid() != my_uid
+        || after.mode() & 0o077 != 0
+    {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!(
+                "State directory {} does not satisfy private 0700 ownership requirements",
+                dir.display()
+            ),
+            ExitCode::GeneralError,
+        ));
+    }
+    Ok(())
 }
 
 fn is_wsl_env() -> bool {
@@ -592,6 +602,58 @@ pub(crate) fn check_personal_path(path: &Path) -> RuntreeResult<()> {
         }
     }
     Ok(())
+}
+
+/// Validates ancestor directories, opens `path` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`,
+/// and verifies ownership, mode, regular-file type, and link count on the open file descriptor.
+pub(crate) fn open_personal_file_secure(path: &Path) -> RuntreeResult<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    check_personal_path(path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                RuntreeError::new(
+                    "INSECURE_PATH",
+                    format!("Unsafe personal config path: {}", path.display()),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint(
+                    "Use a private directory you own, without links or group/other write permissions.",
+                )
+            } else {
+                RuntreeError::new(
+                    "CONFIG_READ_ERROR",
+                    format!("Failed to read {}: {e}", path.display()),
+                    ExitCode::GeneralError,
+                )
+            }
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        RuntreeError::new(
+            "CONFIG_READ_ERROR",
+            format!("Failed to inspect {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+    if !meta.is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+        || meta.nlink() != 1
+    {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!("Unsafe personal config path: {}", path.display()),
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Use a private directory you own, without links or group/other write permissions.",
+        ));
+    }
+    Ok(file)
 }
 
 fn current_home_dir_from(home_env: Option<std::ffi::OsString>) -> Option<PathBuf> {

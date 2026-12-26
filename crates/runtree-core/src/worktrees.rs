@@ -886,9 +886,14 @@ fn copy_recursive(src_root: &Path, dst_root: &Path, src: &Path, dst: &Path) -> s
     ensure_dst_parent_confined(dst_root, dst, &label)?;
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
-        if let Some(src_parent) = src.parent() {
-            ensure_canonical_within(src_root, src_parent, &label)?;
-        }
+        let canon_src_root = fs::canonicalize(src_root)?;
+        let canon_src_parent = match src.parent() {
+            Some(src_parent) => {
+                ensure_canonical_within(src_root, src_parent, &label)?;
+                fs::canonicalize(src_parent)?
+            }
+            None => canon_src_root.clone(),
+        };
         let link_target = fs::read_link(src)?;
         if link_target.is_absolute() {
             return Err(std::io::Error::new(
@@ -896,9 +901,8 @@ fn copy_recursive(src_root: &Path, dst_root: &Path, src: &Path, dst: &Path) -> s
                 format!("Refusing to copy absolute symlink {}", src.display()),
             ));
         }
-        let resolved = normalize_lexical(&src.parent().unwrap_or(src_root).join(&link_target));
-        let norm_root = normalize_lexical(src_root);
-        if !resolved.starts_with(&norm_root) {
+        let resolved_src = normalize_lexical(&canon_src_parent.join(&link_target));
+        if !resolved_src.starts_with(&canon_src_root) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -909,6 +913,19 @@ fn copy_recursive(src_root: &Path, dst_root: &Path, src: &Path, dst: &Path) -> s
         }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
+            ensure_canonical_within(dst_root, parent, &label)?;
+            let canon_dst_root = fs::canonicalize(dst_root)?;
+            let canon_dst_parent = fs::canonicalize(parent)?;
+            let resolved_dst = normalize_lexical(&canon_dst_parent.join(&link_target));
+            if !resolved_dst.starts_with(&canon_dst_root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to create symlink escaping destination root: {}",
+                        dst.display()
+                    ),
+                ));
+            }
         }
         if fs::symlink_metadata(dst).is_ok() {
             let _ = fs::remove_file(dst);
@@ -1031,7 +1048,12 @@ fn run_shell_hook_with_timeout(
         .take()
         .map(|r| spawn_pipe_drainer(r, Arc::clone(&output_buf), progress.clone()));
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    const MAX_HOOK_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(
+            timeout_ms.clamp(100, MAX_HOOK_TIMEOUT_MS),
+        ))
+        .unwrap_or_else(Instant::now);
     let exit_code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status.code().unwrap_or(1)),
@@ -1039,7 +1061,9 @@ fn run_shell_hook_with_timeout(
                 if Instant::now() >= deadline {
                     if pgid > 1 {
                         let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
-                        let grace = Instant::now() + Duration::from_millis(400);
+                        let grace = Instant::now()
+                            .checked_add(Duration::from_millis(400))
+                            .unwrap_or_else(Instant::now);
                         while Instant::now() < grace {
                             if matches!(child.try_wait(), Ok(Some(_))) {
                                 break;
@@ -1754,7 +1778,13 @@ pub fn hydrate_worktree(
             })?;
             if dst.is_file() {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                    RuntreeError::new(
+                        "HOOK_COPY_ERROR",
+                        format!("Couldn't restrict permissions on {target_rel}: {e}"),
+                        ExitCode::GeneralError,
+                    )
+                })?;
             }
             initialized_from_example.push(format!("{tpl_rel} -> {target_rel}"));
         }

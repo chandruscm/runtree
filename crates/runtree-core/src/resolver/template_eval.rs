@@ -31,6 +31,63 @@ pub(super) struct ServiceEndpointRef {
     pub(super) ports: BTreeMap<String, String>,
 }
 
+pub(crate) const MAX_INTERPOLATED_STRING_BYTES: usize = 1024 * 1024;
+const MAX_INTERPOLATE_DEPTH: usize = 8;
+pub(crate) const MAX_COMPOSED_JSON_DEPTH: usize = 64;
+
+pub(crate) fn json_depth_limit_error() -> RuntreeError {
+    RuntreeError::new(
+        "CONFIG_INVALID",
+        format!("Composed JSON value exceeds maximum nesting depth of {MAX_COMPOSED_JSON_DEPTH}"),
+        ExitCode::InvalidArgs,
+    )
+    .with_hint("Reduce nesting across chained exports, envJson, or envJsonPatch definitions.")
+}
+
+pub(crate) fn template_expansion_limit_error(detail: impl Into<String>) -> RuntreeError {
+    RuntreeError::new(
+        "TEMPLATE_EXPANSION_LIMIT",
+        detail.into(),
+        ExitCode::InvalidArgs,
+    )
+    .with_hint("Reduce template nesting or export sizes to stay within template expansion limits.")
+}
+
+pub(crate) fn json_value_depth(value: &serde_json::Value) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        match cur {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    stack.push((v, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+pub(crate) fn drop_json_value(value: serde_json::Value) {
+    let mut stack = vec![value];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            serde_json::Value::Array(items) => stack.extend(items),
+            serde_json::Value::Object(map) => stack.extend(map.into_values()),
+            _ => {}
+        }
+    }
+}
+
 // Declaration order controls interpolation. Keep the existing deterministic
 // encoding once the application value has been constructed.
 pub(super) fn compact_json(mut value: serde_json::Value) -> String {
@@ -262,8 +319,6 @@ impl<'a> TemplateCtx<'a> {
     }
 }
 
-const ESCAPED_DOLLAR_BRACE: &str = "\x00RUNTREE_ESC_DOLLAR_BRACE\x00";
-
 pub fn matches_env_exclude(key: &str, patterns: &[String]) -> bool {
     for raw in patterns {
         let pat = raw.trim();
@@ -286,102 +341,6 @@ pub(super) fn is_mixed_structured_taint(taint: &crate::composition::ExportTaint)
         taint,
         crate::composition::ExportTaint::Object { .. } | crate::composition::ExportTaint::Array(_)
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn expand_shell_vars(
-    input: &str,
-    sensitive: &std::cell::RefCell<runtree_protocol::SensitiveValues>,
-    env_map: &BTreeMap<String, String>,
-    env_tainted: &BTreeSet<String>,
-    env_json_taints: Option<&BTreeMap<String, crate::composition::ExportTaint>>,
-    secret_patterns: &[String],
-    taint_flag: Option<&std::cell::Cell<TaintSignal>>,
-    missing_required_vars: Option<&std::cell::RefCell<BTreeSet<String>>>,
-) -> RuntreeResult<String> {
-    let mut out = String::with_capacity(input.len());
-    let mut last_end = 0usize;
-    for caps in SHELL_VAR_RE.captures_iter(input) {
-        let m = caps.get(0).unwrap();
-        out.push_str(&input[last_end..m.start()]);
-        last_end = m.end();
-
-        let var = &caps[1];
-        let op = caps.get(2).map(|x| x.as_str());
-        let arg = caps.get(3).map(|x| x.as_str());
-
-        let (resolved, is_tainted, is_mixed_json) =
-            if let Some(val) = env_map.get(var).filter(|v| !v.is_empty()) {
-                let key_pat = runtree_protocol::matches_secret_pattern(var, secret_patterns);
-                let mixed = !key_pat
-                    && env_json_taints
-                        .and_then(|jt| jt.get(var))
-                        .is_some_and(is_mixed_structured_taint);
-                let tainted = env_tainted.contains(var) || key_pat;
-                (Some(val.clone()), tainted, mixed)
-            } else if let Ok(val) = std::env::var(var)
-                && !val.is_empty()
-            {
-                let tainted = runtree_protocol::matches_secret_pattern(var, secret_patterns);
-                (Some(val), tainted, false)
-            } else {
-                (None, false, false)
-            };
-
-        if let Some(val) = resolved {
-            if is_tainted {
-                if let Some(flag) = taint_flag {
-                    let mut cur = flag.get();
-                    cur.tainted = true;
-                    if is_mixed_json {
-                        cur.mixed_json = true;
-                    }
-                    flag.set(cur);
-                }
-                if !is_mixed_json {
-                    sensitive.borrow_mut().record_secret(&val);
-                }
-            }
-            out.push_str(&val);
-        } else if op == Some(":?") {
-            if let Some(sink) = missing_required_vars {
-                sink.borrow_mut().insert(var.to_string());
-                out.push_str(&format!("<UNSET:{var}>"));
-            } else {
-                let custom = arg.map(str::trim).filter(|s| !s.is_empty());
-                let msg = match custom {
-                    Some(reason) => {
-                        format!(
-                            "Required environment variable \"{var}\" is unset or empty: {reason}"
-                        )
-                    }
-                    None => format!("Required environment variable \"{var}\" is unset or empty"),
-                };
-                return Err(RuntreeError::new(
-                    "REQUIRED_ENV_MISSING",
-                    msg,
-                    ExitCode::InvalidArgs,
-                )
-                .with_detail("variable", var.into())
-                .with_hint(format!(
-                    "Define {var} in your environment's envFile (e.g. .env.staging) or pass it in the shell environment. To preview without local secrets, pass `--dry-run --allow-missing-env`."
-                )));
-            }
-        } else {
-            let value = arg.unwrap_or("");
-            if runtree_protocol::matches_secret_pattern(var, secret_patterns) && !value.is_empty() {
-                if let Some(flag) = taint_flag {
-                    let mut cur = flag.get();
-                    cur.tainted = true;
-                    flag.set(cur);
-                }
-                sensitive.borrow_mut().record_secret(value);
-            }
-            out.push_str(value);
-        }
-    }
-    out.push_str(&input[last_end..]);
-    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -742,20 +701,21 @@ pub(super) fn interpolate_env_value(
                     let json_taint = coalesce
                         .as_ref()
                         .and_then(|c| term_mixed_json_taint(&c.chosen_term, &tracked));
-                    let rendered =
-                        export_value_to_string(&value).replace("$${", ESCAPED_DOLLAR_BRACE);
-                    let expanded = expand_shell_vars(
-                        &rendered,
-                        tracked.sensitive,
-                        tracked.env_map,
-                        tracked.env_tainted,
-                        tracked.env_json_taints,
-                        tracked.secret_patterns,
-                        tracked.taint_flag,
-                        tracked.missing_required_vars,
-                    )
-                    .map_err(|err| tracked.error(err))?
-                    .replace(ESCAPED_DOLLAR_BRACE, "${");
+                    let raw_rendered = export_value_to_string(&value);
+                    let expanded = if coalesce.as_ref().is_some_and(|c| {
+                        matches!(c.chosen_term, crate::template::CoalesceTerm::Literal(_))
+                    }) {
+                        let mut out = String::with_capacity(raw_rendered.len());
+                        interpolate_string_inner(&raw_rendered, &tracked, 1, false, &mut out)?;
+                        out
+                    } else {
+                        if raw_rendered.len() > MAX_INTERPOLATED_STRING_BYTES {
+                            return Err(tracked.error(template_expansion_limit_error(format!(
+                                "Template expansion exceeded maximum size of {MAX_INTERPOLATED_STRING_BYTES} bytes"
+                            ))));
+                        }
+                        raw_rendered
+                    };
                     let sig = taint.get();
                     Ok(EnvEval::Value {
                         value: expanded,
@@ -801,18 +761,137 @@ pub(super) fn interpolate_env_value(
     })
 }
 
-pub(super) fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<String> {
-    // Support Docker-Compose-style `$${VAR}` -> literal `${VAR}` escaping across all passes.
-    let mut current = input.replace("$${", ESCAPED_DOLLAR_BRACE);
-    for _ in 0..3 {
-        let spans = crate::template::scan_templates(&current);
-        let mut next = String::with_capacity(current.len());
-        let mut cursor = 0usize;
-        for span in spans {
-            next.push_str(&current[cursor..span.start]);
+fn push_bounded(out: &mut String, piece: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<()> {
+    if out.len().saturating_add(piece.len()) > MAX_INTERPOLATED_STRING_BYTES {
+        return Err(ctx.error(template_expansion_limit_error(format!(
+            "Template expansion exceeded maximum size of {MAX_INTERPOLATED_STRING_BYTES} bytes"
+        ))));
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+struct ShellVarSpan<'a> {
+    var: &'a str,
+    op: Option<&'a str>,
+    arg: Option<&'a str>,
+    len: usize,
+}
+
+/// Parses `${VAR}`, `${VAR:-default}`, or `${VAR:?message}` starting at byte 0 of `input`,
+/// allowing balanced `{{ ... }}` and nested `${ ... }` inside the authored default/message.
+fn parse_shell_var_span(input: &str) -> Option<ShellVarSpan<'_>> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'$' || bytes[1] != b'{' {
+        return None;
+    }
+    if !(bytes[2].is_ascii_alphabetic() || bytes[2] == b'_') {
+        return None;
+    }
+    let mut idx = 3usize;
+    while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+        idx += 1;
+    }
+    let var = &input[2..idx];
+    if idx >= bytes.len() {
+        return None;
+    }
+    if bytes[idx] == b'}' {
+        return Some(ShellVarSpan {
+            var,
+            op: None,
+            arg: None,
+            len: idx + 1,
+        });
+    }
+    if bytes[idx] == b':'
+        && idx + 1 < bytes.len()
+        && (bytes[idx + 1] == b'-' || bytes[idx + 1] == b'?')
+    {
+        let op = &input[idx..idx + 2];
+        let arg_start = idx + 2;
+        let mut j = arg_start;
+        let mut brace_depth = 0usize;
+        while j < bytes.len() {
+            if bytes[j] == b'{'
+                && j + 1 < bytes.len()
+                && bytes[j + 1] == b'{'
+                && let Some(span) = crate::template::scan_templates(&input[j..])
+                    .into_iter()
+                    .next()
+                && span.start == 0
+            {
+                j += span.end;
+                continue;
+            }
+            if bytes[j] == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'{' {
+                brace_depth += 1;
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'}' {
+                if brace_depth == 0 {
+                    return Some(ShellVarSpan {
+                        var,
+                        op: Some(op),
+                        arg: Some(&input[arg_start..j]),
+                        len: j + 1,
+                    });
+                }
+                brace_depth -= 1;
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
+fn interpolate_string_inner(
+    input: &str,
+    ctx: &TemplateCtx<'_>,
+    depth: usize,
+    expand_templates: bool,
+    out: &mut String,
+) -> RuntreeResult<()> {
+    if depth > MAX_INTERPOLATE_DEPTH {
+        return Err(ctx.error(template_expansion_limit_error(format!(
+            "Template expansion exceeded maximum nesting depth of {MAX_INTERPOLATE_DEPTH}"
+        ))));
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // Docker-Compose-style `$${VAR}` -> literal `${VAR}` escape.
+        if bytes[i] == b'$' && i + 2 < len && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
+            push_bounded(out, "${", ctx)?;
+            i += 3;
+            continue;
+        }
+        // Author-written `{{ ... }}` template span.
+        if expand_templates
+            && bytes[i] == b'{'
+            && i + 1 < len
+            && bytes[i + 1] == b'{'
+            && let Some(span) = crate::template::scan_templates(&input[i..])
+                .into_iter()
+                .next()
+            && span.start == 0
+        {
             let inner = span.inner.trim();
-            match eval_template_expr(inner, span.raw(&current), ctx, ctx.scope)? {
-                ExprEval::Value { value, .. } => next.push_str(&export_value_to_string(&value)),
+            match eval_template_expr(inner, span.raw(&input[i..]), ctx, ctx.scope)? {
+                ExprEval::Value { value, coalesce } => {
+                    let rendered = export_value_to_string(&value);
+                    // Only an authored literal fallback in `?? "..."` may contain `${VAR}`
+                    // expressions; runtime values are pushed verbatim and never re-scanned.
+                    if coalesce.as_ref().is_some_and(|c| {
+                        matches!(c.chosen_term, crate::template::CoalesceTerm::Literal(_))
+                    }) {
+                        interpolate_string_inner(&rendered, ctx, depth + 1, false, out)?;
+                    } else {
+                        push_bounded(out, &rendered, ctx)?;
+                    }
+                }
                 ExprEval::Null { .. } => {
                     return Err(ctx.error(
                         RuntreeError::new(
@@ -826,26 +905,101 @@ pub(super) fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeR
                     ));
                 }
             }
-            cursor = span.end;
+            i += span.end;
+            continue;
         }
-        next.push_str(&current[cursor..]);
-        let expanded = expand_shell_vars(
-            &next,
-            ctx.sensitive,
-            ctx.env_map,
-            ctx.env_tainted,
-            ctx.env_json_taints,
-            ctx.secret_patterns,
-            ctx.taint_flag,
-            ctx.missing_required_vars,
-        )
-        .map_err(|err| ctx.error(err))?;
-        if expanded == current {
-            break;
+        // Author-written `${VAR}`, `${VAR:-default}`, or `${VAR:?message}`.
+        if bytes[i] == b'$'
+            && i + 1 < len
+            && bytes[i + 1] == b'{'
+            && let Some(span) = parse_shell_var_span(&input[i..])
+        {
+            let (resolved, is_tainted, is_mixed_json) =
+                if let Some(val) = ctx.env_map.get(span.var).filter(|v| !v.is_empty()) {
+                    let key_pat =
+                        runtree_protocol::matches_secret_pattern(span.var, ctx.secret_patterns);
+                    let mixed = !key_pat
+                        && ctx
+                            .env_json_taints
+                            .and_then(|jt| jt.get(span.var))
+                            .is_some_and(is_mixed_structured_taint);
+                    let tainted = ctx.env_tainted.contains(span.var) || key_pat;
+                    (Some(val.clone()), tainted, mixed)
+                } else if let Ok(val) = std::env::var(span.var)
+                    && !val.is_empty()
+                {
+                    let tainted =
+                        runtree_protocol::matches_secret_pattern(span.var, ctx.secret_patterns);
+                    (Some(val), tainted, false)
+                } else {
+                    (None, false, false)
+                };
+
+            if let Some(val) = resolved {
+                if is_tainted {
+                    if is_mixed_json {
+                        ctx.mark_mixed_json_tainted();
+                    } else {
+                        ctx.mark_tainted();
+                        ctx.sensitive.borrow_mut().record_secret(&val);
+                    }
+                }
+                // Runtime environment values are pushed verbatim and never re-scanned.
+                push_bounded(out, &val, ctx)?;
+            } else if span.op == Some(":?") {
+                if let Some(sink) = ctx.missing_required_vars {
+                    sink.borrow_mut().insert(span.var.to_string());
+                    push_bounded(out, &format!("<UNSET:{}>", span.var), ctx)?;
+                } else {
+                    let custom = span.arg.map(str::trim).filter(|s| !s.is_empty());
+                    let msg = match custom {
+                        Some(reason) => format!(
+                            "Required environment variable \"{}\" is unset or empty: {reason}",
+                            span.var
+                        ),
+                        None => format!(
+                            "Required environment variable \"{}\" is unset or empty",
+                            span.var
+                        ),
+                    };
+                    return Err(ctx.error(
+                        RuntreeError::new("REQUIRED_ENV_MISSING", msg, ExitCode::InvalidArgs)
+                            .with_detail("variable", span.var.into())
+                            .with_hint(format!(
+                                "Define {} in your environment's envFile (e.g. .env.staging) or pass it in the shell environment. To preview without local secrets, pass `--dry-run --allow-missing-env`.",
+                                span.var
+                            )),
+                    ));
+                }
+            } else if let Some(default_raw) = span.arg {
+                let default_start = out.len();
+                interpolate_string_inner(default_raw, ctx, depth + 1, expand_templates, out)?;
+                let rendered_default = &out[default_start..];
+                if runtree_protocol::matches_secret_pattern(span.var, ctx.secret_patterns)
+                    && !rendered_default.is_empty()
+                {
+                    ctx.mark_tainted();
+                    ctx.sensitive.borrow_mut().record_secret(rendered_default);
+                }
+            }
+            i += span.len;
+            continue;
         }
-        current = expanded;
+        // Advance literal chunk up to the next `$` or `{` (always ASCII UTF-8 boundaries).
+        let start = i;
+        i += 1;
+        while i < len && bytes[i] != b'$' && bytes[i] != b'{' {
+            i += 1;
+        }
+        push_bounded(out, &input[start..i], ctx)?;
     }
-    Ok(current.replace(ESCAPED_DOLLAR_BRACE, "${"))
+    Ok(())
+}
+
+pub(super) fn interpolate_string(input: &str, ctx: &TemplateCtx<'_>) -> RuntreeResult<String> {
+    let mut out = String::with_capacity(input.len());
+    interpolate_string_inner(input, ctx, 0, true, &mut out)?;
+    Ok(out)
 }
 
 fn lookup_standalone_value(
@@ -945,12 +1099,29 @@ pub(super) fn render_json(
     val: &serde_json::Value,
     ctx: &TemplateCtx<'_>,
     render_keys: bool,
-    mut trace: Option<(&mut Vec<serde_json::Value>, String)>,
+    trace: Option<(&mut Vec<serde_json::Value>, String)>,
 ) -> RuntreeResult<(serde_json::Value, crate::composition::ExportTaint)> {
+    render_json_inner(val, ctx, render_keys, trace, 0)
+}
+
+fn render_json_inner(
+    val: &serde_json::Value,
+    ctx: &TemplateCtx<'_>,
+    render_keys: bool,
+    mut trace: Option<(&mut Vec<serde_json::Value>, String)>,
+    depth: usize,
+) -> RuntreeResult<(serde_json::Value, crate::composition::ExportTaint)> {
+    if depth > MAX_COMPOSED_JSON_DEPTH {
+        return Err(ctx.error(json_depth_limit_error()));
+    }
     match val {
         serde_json::Value::String(s) => {
-            if let Some(structured) = lookup_standalone_value(s, ctx)? {
-                return Ok(structured);
+            if let Some((structured, taint)) = lookup_standalone_value(s, ctx)? {
+                if depth + json_value_depth(&structured) > MAX_COMPOSED_JSON_DEPTH {
+                    drop_json_value(structured);
+                    return Err(ctx.error(json_depth_limit_error()));
+                }
+                return Ok((structured, taint));
             }
             let flag = std::cell::Cell::new(TaintSignal::default());
             let rendered = interpolate_string(s, &ctx.with_taint(&flag))?;
@@ -976,7 +1147,7 @@ pub(super) fn render_json(
                 let child = trace
                     .as_mut()
                     .map(|(changes, path)| (&mut **changes, format!("{path}[{i}]")));
-                let (rv, rt) = render_json(v, ctx, render_keys, child)?;
+                let (rv, rt) = render_json_inner(v, ctx, render_keys, child, depth + 1)?;
                 if rt.is_tainted() {
                     any_tainted = true;
                 }
@@ -1014,7 +1185,7 @@ pub(super) fn render_json(
                     }
                     (&mut **changes, format!("{path}[{i}]"))
                 });
-                let (rv, rt) = render_json(v, ctx, render_keys, child)?;
+                let (rv, rt) = render_json_inner(v, ctx, render_keys, child, depth + 1)?;
                 if key_tainted {
                     tainted_keys.insert(key.clone());
                 }
@@ -1039,28 +1210,55 @@ pub(super) fn render_json(
     }
 }
 
-/// Applies RFC 7396 JSON Merge Patch recursively (`null` removes keys; objects merge; scalars/arrays replace).
-pub(crate) fn json_merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
+/// Applies RFC 7396 JSON Merge Patch recursively (`null` removes keys; objects merge; scalars/arrays replace),
+/// enforcing `MAX_COMPOSED_JSON_DEPTH` to prevent unbounded nesting across chained patches.
+pub(crate) fn json_merge_patch(
+    target: &mut serde_json::Value,
+    patch: serde_json::Value,
+) -> RuntreeResult<()> {
+    json_merge_patch_bounded(target, patch, 0)
+}
+
+fn json_merge_patch_bounded(
+    target: &mut serde_json::Value,
+    patch: serde_json::Value,
+    depth: usize,
+) -> RuntreeResult<()> {
+    if depth > MAX_COMPOSED_JSON_DEPTH {
+        drop_json_value(patch);
+        return Err(json_depth_limit_error());
+    }
     match patch {
         serde_json::Value::Object(patch_map) => {
             if !target.is_object() {
-                *target = serde_json::Value::Object(serde_json::Map::new());
+                let prev =
+                    std::mem::replace(target, serde_json::Value::Object(serde_json::Map::new()));
+                drop_json_value(prev);
             }
             let target_map = target.as_object_mut().expect("object target");
             for (k, v) in patch_map {
                 if v.is_null() {
-                    target_map.shift_remove(&k);
+                    if let Some(removed) = target_map.shift_remove(&k) {
+                        drop_json_value(removed);
+                    }
                 } else if let Some(existing) = target_map.get_mut(&k) {
-                    json_merge_patch(existing, v);
+                    json_merge_patch_bounded(existing, v, depth + 1)?;
                 } else {
                     let mut slot = serde_json::Value::Null;
-                    json_merge_patch(&mut slot, v);
+                    json_merge_patch_bounded(&mut slot, v, depth + 1)?;
                     target_map.insert(k, slot);
                 }
             }
+            Ok(())
         }
         other => {
-            *target = other;
+            if depth + json_value_depth(&other) > MAX_COMPOSED_JSON_DEPTH {
+                drop_json_value(other);
+                return Err(json_depth_limit_error());
+            }
+            let prev = std::mem::replace(target, other);
+            drop_json_value(prev);
+            Ok(())
         }
     }
 }
@@ -1170,7 +1368,7 @@ pub(super) fn apply_env_json_and_patch(
             );
         }
         base_taint.merge_patch(&base_val, &rendered_patch, patch_taint);
-        json_merge_patch(&mut base_val, rendered_patch);
+        json_merge_patch(&mut base_val, rendered_patch).map_err(|err| base_ctx.error(err))?;
         if runtree_protocol::matches_secret_pattern(k, base_ctx.secret_patterns) {
             base_taint = crate::composition::ExportTaint::Tainted;
         }

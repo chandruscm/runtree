@@ -1373,4 +1373,79 @@ mod tests {
             err.message
         );
     }
+
+    #[test]
+    fn rejects_dot_git_clone_bypasses_and_dir_traversal_and_duration_overflow() {
+        for bad_clone in [".git", "./.git", ".GIT", "sub/.git/hooks", ".", "./", ""] {
+            let cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "p",
+                "worktree": { "clone": [bad_clone] },
+                "services": { "api": { "environments": { "local": { "command": "./serve" } } } }
+            }))
+            .unwrap();
+            let err = cfg
+                .validate()
+                .expect_err(&format!("clone entry `{bad_clone}` must be rejected"));
+            assert_eq!(err.code, "CONFIG_INVALID");
+        }
+
+        for bad_dir in ["../escape", "sub/../../escape", "/etc"] {
+            let task_cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "p",
+                "services": { "api": { "environments": { "local": { "command": "./serve" } } } },
+                "tasks": { "t": { "command": "./run", "dir": bad_dir } }
+            }))
+            .unwrap();
+            assert_eq!(task_cfg.validate().unwrap_err().code, "CONFIG_INVALID");
+
+            let svc_cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "p",
+                "services": {
+                    "api": {
+                        "environments": {
+                            "local": { "command": "./serve", "dir": bad_dir }
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            assert_eq!(svc_cfg.validate().unwrap_err().code, "CONFIG_INVALID");
+
+            let logs_cfg: RuntreeConfig = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "project": "p",
+                "services": {
+                    "api": {
+                        "environments": {
+                            "remote": {
+                                "url": "https://api.example.test",
+                                "logs": { "command": "./logs", "dir": bad_dir }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            assert_eq!(logs_cfg.validate().unwrap_err().code, "CONFIG_INVALID");
+        }
+
+        assert!(parse_duration_ms("18446744073709551s").is_err());
+        assert!(parse_duration_ms("525601m").is_err());
+        assert_eq!(
+            parse_duration_ms("525600m").unwrap(),
+            365 * 24 * 60 * 60 * 1000
+        );
+    }
+
+    #[test]
+    fn deep_export_taint_drops_iteratively_without_stack_overflow() {
+        let mut node = ExportTaint::Tainted;
+        for _ in 0..20_000 {
+            node = ExportTaint::Array(vec![node]);
+        }
+        drop(node);
+    }
 }

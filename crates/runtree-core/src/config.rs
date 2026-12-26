@@ -363,6 +363,29 @@ fn parse_config_value(path: &Path) -> RuntreeResult<(Value, Source)> {
     ))
 }
 
+fn parse_config_file(path: &Path, mut file: fs::File) -> RuntreeResult<(Value, Source)> {
+    use std::io::Read;
+
+    require_yaml(path)?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|e| {
+        RuntreeError::new(
+            "CONFIG_READ_ERROR",
+            format!("Failed to read {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+
+    let raw = parse_yaml(&content).map_err(|e| yaml_error(path, e))?;
+    Ok((
+        raw,
+        Source {
+            file: path.to_owned(),
+            text: content,
+        },
+    ))
+}
+
 fn yaml_error(path: &Path, error: serde_yaml_ng::Error) -> RuntreeError {
     // Parser messages can quote duplicate keys and include paths through user
     // data. At this point we don't yet have a set of sensitive values.

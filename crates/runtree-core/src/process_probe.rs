@@ -376,6 +376,8 @@ fn list_listening_sockets(
     processes: &BTreeMap<u32, OsProcessInfo>,
 ) -> std::io::Result<Vec<ListeningSocket>> {
     use nix::libc;
+    // SAFETY: `runtree_tcp_listener_info` is compiled from `src/macos_socket.c` by `build.rs`
+    // with the exact C ABI signature below and never retains pointers past return.
     unsafe extern "C" {
         fn runtree_tcp_listener_info(
             pid: i32,
@@ -393,12 +395,18 @@ fn list_listening_sockets(
     let mut fds = vec![empty; 128];
     let mut results = Vec::new();
     for (&pid, process) in processes {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            continue;
+        };
+        if pid_i32 <= 0 {
+            continue;
+        }
         let count = loop {
             // SAFETY: proc_pidinfo gets a writable, aligned slice and its exact
             // byte capacity, bounded below i32::MAX. No pointer is retained.
             let bytes = unsafe {
                 libc::proc_pidinfo(
-                    pid as i32,
+                    pid_i32,
                     libc::PROC_PIDLISTFDS,
                     0,
                     fds.as_mut_ptr().cast(),
@@ -426,12 +434,7 @@ fn list_listening_sockets(
             let mut addr_bytes = [0u8; 16];
             // SAFETY: scalar inputs plus valid writable stack pointers for family and 16-byte addr.
             let port = unsafe {
-                runtree_tcp_listener_info(
-                    pid as i32,
-                    fd.proc_fd,
-                    &mut family,
-                    addr_bytes.as_mut_ptr(),
-                )
+                runtree_tcp_listener_info(pid_i32, fd.proc_fd, &mut family, addr_bytes.as_mut_ptr())
             };
             if port > 0 {
                 let bind_addr = match family {

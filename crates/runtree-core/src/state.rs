@@ -34,7 +34,16 @@ fn acquire_state_lock() -> RuntreeResult<StateLockGuard> {
                 ExitCode::GeneralError,
             )
         })?;
-    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        RuntreeError::new(
+            "STATE_LOCK_ERROR",
+            format!(
+                "Failed setting permissions on state lockfile {}: {e}",
+                lock_path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+    })?;
     let flock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| {
         RuntreeError::new(
             "STATE_LOCK_ERROR",
