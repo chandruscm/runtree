@@ -2299,7 +2299,13 @@ pub async fn restart_service_or_deployment_with_options(
             &silent,
         )
         .await?;
-        let previous = check_ownership(&mut client, &initial).await?;
+        let previous = match check_ownership(&mut client, &initial).await {
+            Ok(prev) => prev,
+            Err(e) => {
+                let _ = client.release_op_lock(&dep_lock).await;
+                return Err(e);
+            }
+        };
         let pending_start = if previous.is_none() {
             let pending_rec = initial.run_record();
             let pending_key = pending_rec.key.clone();
@@ -2340,147 +2346,178 @@ pub async fn restart_service_or_deployment_with_options(
         } else {
             None
         };
-        let existing_panes = client.list_panes().await?;
-        let mut inputs = ResolveOptions {
-            tls_override,
-            ..Default::default()
-        };
-        let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &existing_panes, &[]);
-        let existing = runtime.evaluate(&initial);
-        for s in &existing.services {
-            if wanted.contains(s.id.as_str())
-                && matches!(
-                    s.origin,
-                    ServiceOrigin::Remote | ServiceOrigin::Configuration | ServiceOrigin::External
-                )
-            {
-                return Err(RuntreeError::new(
-                    "SERVICE_NOT_MANAGED",
-                    format!("runtree does not own `{}` ({})", s.id, s.ownership),
-                    ExitCode::Conflict,
-                )
-                .with_hint(
-                    "Only restart a managed service. Use `runtree verify` to check availability.",
-                ));
+        let preflight: RuntreeResult<(
+            runtree_protocol::DeploymentStatus,
+            ResolvedDeployment,
+            RunRecord,
+        )> = async {
+            let existing_panes = client.list_panes().await?;
+            let mut inputs = ResolveOptions {
+                tls_override,
+                ..Default::default()
+            };
+            let runtime = RuntimeSnapshot::capture(config, &ctx.repo_root, &existing_panes, &[]);
+            let existing = runtime.evaluate(&initial);
+            for s in &existing.services {
+                if wanted.contains(s.id.as_str())
+                    && matches!(
+                        s.origin,
+                        ServiceOrigin::Remote
+                            | ServiceOrigin::Configuration
+                            | ServiceOrigin::External
+                    )
+                {
+                    return Err(RuntreeError::new(
+                        "SERVICE_NOT_MANAGED",
+                        format!("runtree does not own `{}` ({})", s.id, s.ownership),
+                        ExitCode::Conflict,
+                    )
+                    .with_hint(
+                        "Only restart a managed service. Use `runtree verify` to check availability.",
+                    ));
+                }
             }
+            RuntimeSnapshot::external_ports(&initial, &existing, &mut inputs, |_| true)?;
+            prepare_allocated_ports(&mut client, &existing_panes, &initial, &mut inputs).await?;
+            let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
+                config,
+                &ctx.repo_root,
+                worktree,
+                env_name,
+                refresh_env,
+                false,
+                Some(&mut client),
+            )
+            .await?;
+            let resolved = resolve_deployment(
+                config,
+                worktree,
+                env_name,
+                &ctx.repo_root,
+                &ResolveOptions {
+                    env_command_values,
+                    missing_env_commands,
+                    ..inputs
+                },
+            )?;
+            let targets: Vec<&ResolvedService> = resolved
+                .services
+                .iter()
+                .filter(|s| wanted.contains(s.id.as_str()))
+                .collect();
+
+            let owner = &resolved.deployment_id;
+            for svc in &targets {
+                let key = resolved.service_key(svc);
+                if existing_panes.iter().any(|p| {
+                    p.running
+                        && p.kind == PaneKind::Runner
+                        && p.service_id == svc.id
+                        && p.deployment_key() == key
+                        && (p.route_port != svc.route.as_ref().and_then(|r| r.allocated_port)
+                            || p.allocated_ports != svc.allocated_ports)
+                }) {
+                    return Err(RuntreeError::new(
+                        "SERVICE_ENDPOINT_CHANGED",
+                        format!("Targeted restart would change live ports for `{}`", svc.id),
+                        ExitCode::Conflict,
+                    )
+                    .with_detail("service", serde_json::json!(svc.id))
+                    .with_hint("Restore the prior port settings or stop affected consumers before changing the service endpoints."));
+                }
+                // Restart may change a private launch. It must not silently rebind
+                // another run's shared process to this caller's inputs.
+                if svc.scope != ServiceScope::Run
+                    && existing
+                        .services
+                        .iter()
+                        .find(|s| s.id == svc.id)
+                        .and_then(|s| s.shared_owners.as_ref())
+                        .is_some_and(|owners| owners.iter().any(|o| o != owner))
+                {
+                    client
+                        .call(RpcMethod::CheckLaunch(Box::new(
+                            build_start_service_request(config, &resolved, svc, &[])?,
+                        )))
+                        .await?;
+                }
+            }
+
+            let record = previous.clone().unwrap_or_else(|| resolved.run_record());
+            let mut preview_record = record.clone();
+            for svc in &targets {
+                preview_record
+                    .origins
+                    .insert(svc.id.clone(), ServiceOrigin::Runtree);
+                preview_record.scopes.insert(svc.id.clone(), svc.scope);
+                preview_record
+                    .dependencies
+                    .insert(svc.id.clone(), svc.depends_on.clone());
+            }
+            // Preflight active subscriptions before stopping any targeted service.
+            for spec in crate::triggers::subscriptions(config, &resolved, &preview_record)? {
+                client
+                    .call(RpcMethod::CheckTask {
+                        run_id: preview_record.id.clone(),
+                        reconcile: true,
+                        subscription: Box::new(spec),
+                    })
+                    .await?;
+            }
+            if resolved.routing_enabled
+                && targets.iter().any(|s| {
+                    s.route
+                        .as_ref()
+                        .map(|r| r.mode == RouteMode::Proxy)
+                        .unwrap_or(false)
+                })
+            {
+                client
+                    .ensure_proxy(crate::proxy::listener_settings(&resolved))
+                    .await?;
+            }
+            {
+                let run_dir_to_create = resolved.run_dir.clone();
+                let wt_dir_to_create = resolved.worktree_data_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(ref rd) = run_dir_to_create {
+                        runtree_core::paths::ensure_scratch_dir(Path::new(rd))?;
+                    }
+                    if let Some(ref dd) = wt_dir_to_create {
+                        runtree_core::paths::ensure_scratch_dir(Path::new(dd))?;
+                    }
+                    Ok::<(), RuntreeError>(())
+                })
+                .await
+                .map_err(|e| {
+                    RuntreeError::new(
+                        "TASK_JOIN_ERROR",
+                        format!("Scratch directory setup task panicked: {e}"),
+                        ExitCode::GeneralError,
+                    )
+                })??;
+            }
+            Ok((existing, resolved, record))
         }
-        RuntimeSnapshot::external_ports(&initial, &existing, &mut inputs, |_| true)?;
-        prepare_allocated_ports(&mut client, &existing_panes, &initial, &mut inputs).await?;
-        let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
-            config,
-            &ctx.repo_root,
-            worktree,
-            env_name,
-            refresh_env,
-            false,
-            Some(&mut client),
-        )
-        .await?;
-        let resolved = resolve_deployment(
-            config,
-            worktree,
-            env_name,
-            &ctx.repo_root,
-            &ResolveOptions {
-                env_command_values,
-                missing_env_commands,
-                ..inputs
-            },
-        )?;
+        .await;
+        let (existing, resolved, mut record) = match preflight {
+            Ok(ready) => ready,
+            Err(e) => {
+                if let Some((pk, tok)) = pending_start {
+                    let _ = client.forget_pending_start(pk, tok).await;
+                }
+                if let Some(key) = &shared_lock {
+                    let _ = client.release_op_lock(key).await;
+                }
+                let _ = client.release_op_lock(&dep_lock).await;
+                return Err(e);
+            }
+        };
         let targets: Vec<&ResolvedService> = resolved
             .services
             .iter()
             .filter(|s| wanted.contains(s.id.as_str()))
             .collect();
-
-        let owner = &resolved.deployment_id;
-        for svc in &targets {
-            let key = resolved.service_key(svc);
-            if existing_panes.iter().any(|p| {
-                p.running
-                    && p.kind == PaneKind::Runner
-                    && p.service_id == svc.id
-                    && p.deployment_key() == key
-                    && (p.route_port != svc.route.as_ref().and_then(|r| r.allocated_port)
-                        || p.allocated_ports != svc.allocated_ports)
-            }) {
-                return Err(RuntreeError::new("SERVICE_ENDPOINT_CHANGED",
-                    format!("Targeted restart would change live ports for `{}`", svc.id), ExitCode::Conflict)
-                    .with_detail("service", serde_json::json!(svc.id))
-                    .with_hint("Restore the prior port settings or stop affected consumers before changing the service endpoints."));
-            }
-            // Restart may change a private launch. It must not silently rebind
-            // another run's shared process to this caller's inputs.
-            if svc.scope != ServiceScope::Run
-                && existing
-                    .services
-                    .iter()
-                    .find(|s| s.id == svc.id)
-                    .and_then(|s| s.shared_owners.as_ref())
-                    .is_some_and(|owners| owners.iter().any(|o| o != owner))
-            {
-                client
-                    .call(RpcMethod::CheckLaunch(Box::new(
-                        build_start_service_request(config, &resolved, svc, &[])?,
-                    )))
-                    .await?;
-            }
-        }
-
-        let mut record = previous.clone().unwrap_or_else(|| resolved.run_record());
-        let mut preview_record = record.clone();
-        for svc in &targets {
-            preview_record
-                .origins
-                .insert(svc.id.clone(), ServiceOrigin::Runtree);
-            preview_record.scopes.insert(svc.id.clone(), svc.scope);
-            preview_record
-                .dependencies
-                .insert(svc.id.clone(), svc.depends_on.clone());
-        }
-        // Preflight active subscriptions before stopping any targeted service.
-        for spec in crate::triggers::subscriptions(config, &resolved, &preview_record)? {
-            client
-                .call(RpcMethod::CheckTask {
-                    run_id: preview_record.id.clone(),
-                    reconcile: true,
-                    subscription: Box::new(spec),
-                })
-                .await?;
-        }
-        if resolved.routing_enabled
-            && targets.iter().any(|s| {
-                s.route
-                    .as_ref()
-                    .map(|r| r.mode == RouteMode::Proxy)
-                    .unwrap_or(false)
-            })
-        {
-            client
-                .ensure_proxy(crate::proxy::listener_settings(&resolved))
-                .await?;
-        }
-        {
-            let run_dir_to_create = resolved.run_dir.clone();
-            let wt_dir_to_create = resolved.worktree_data_dir.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Some(ref rd) = run_dir_to_create {
-                    runtree_core::paths::ensure_scratch_dir(Path::new(rd))?;
-                }
-                if let Some(ref dd) = wt_dir_to_create {
-                    runtree_core::paths::ensure_scratch_dir(Path::new(dd))?;
-                }
-                Ok::<(), RuntreeError>(())
-            })
-            .await
-            .map_err(|e| {
-                RuntreeError::new(
-                    "TASK_JOIN_ERROR",
-                    format!("Scratch directory setup task panicked: {e}"),
-                    ExitCode::GeneralError,
-                )
-            })??;
-        }
 
         let mut results = Vec::new();
         let mut batch = LaunchBatch::default();

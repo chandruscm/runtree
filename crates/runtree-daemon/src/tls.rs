@@ -77,7 +77,11 @@ fn read_file_nofollow(path: &Path, require_private_key_mode: bool) -> RuntreeRes
                 path.display()
             ),
             ExitCode::GeneralError,
-        ));
+        )
+        .with_hint(format!(
+            "Ensure {} is a regular file owned by your user (not a symlink or another user's file).",
+            path.display()
+        )));
     }
     if require_private_key_mode && meta.mode() & 0o077 != 0 {
         return Err(RuntreeError::new(
@@ -302,6 +306,7 @@ impl std::fmt::Debug for DynamicSniResolver {
 }
 
 impl DynamicSniResolver {
+    #[cfg(test)]
     pub fn new(ca: LocalCa) -> Self {
         Self::with_allowlist(ca, "localhost".to_string(), None)
             .expect("generate ephemeral leaf TLS keypair")
@@ -442,12 +447,37 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
-    if let Ok(env_file) = std::env::var("SSL_CERT_FILE") {
+fn is_runtree_generated_ca_bundle(
+    path: &Path,
+    exclude_dir: Option<&Path>,
+    exclude_path: &Path,
+) -> bool {
+    if is_same_file(path, exclude_path) {
+        return true;
+    }
+    if let Some(dir) = exclude_dir
+        && let (Ok(canon_dir), Some(parent)) = (fs::canonicalize(dir), path.parent())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent == canon_dir
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && name.starts_with("ca-bundle")
+        && name.ends_with(".pem")
+    {
+        return true;
+    }
+    false
+}
+
+fn read_system_ca_bundle_pem_with_env(
+    exclude_dir: Option<&Path>,
+    exclude_path: &Path,
+    ssl_cert_file: Option<&str>,
+) -> Option<String> {
+    if let Some(env_file) = ssl_cert_file {
         let trimmed = env_file.trim();
         if !trimmed.is_empty() {
             let p = Path::new(trimmed);
-            if !is_same_file(p, exclude_path)
+            if !is_runtree_generated_ca_bundle(p, exclude_dir, exclude_path)
                 && p.is_file()
                 && let Ok(content) = fs::read_to_string(p)
                 && content.contains("-----BEGIN CERTIFICATE-----")
@@ -464,7 +494,7 @@ fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
         "/etc/ssl/cert.pem",
     ] {
         let p = Path::new(candidate);
-        if !is_same_file(p, exclude_path)
+        if !is_runtree_generated_ca_bundle(p, exclude_dir, exclude_path)
             && p.is_file()
             && let Ok(content) = fs::read_to_string(p)
             && content.contains("-----BEGIN CERTIFICATE-----")
@@ -497,7 +527,7 @@ fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("pem")
-                && !is_same_file(&p, exclude_path)
+                && !is_runtree_generated_ca_bundle(&p, exclude_dir, exclude_path)
                 && let Ok(content) = fs::read_to_string(&p)
                 && content.contains("-----BEGIN CERTIFICATE-----")
             {
@@ -514,7 +544,29 @@ fn read_system_ca_bundle_pem(exclude_path: &Path) -> Option<String> {
     None
 }
 
+fn read_system_ca_bundle_pem(exclude_dir: Option<&Path>, exclude_path: &Path) -> Option<String> {
+    let env_val = std::env::var("SSL_CERT_FILE").ok();
+    read_system_ca_bundle_pem_with_env(exclude_dir, exclude_path, env_val.as_deref())
+}
+
 static NEXT_CA_BUNDLE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SYSTEM_ROOT_CERTS: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
+    std::sync::OnceLock::new();
+
+fn cached_system_root_certs() -> &'static [CertificateDer<'static>] {
+    SYSTEM_ROOT_CERTS
+        .get_or_init(|| {
+            let exclude_dir = tls_dir_path().ok();
+            let exclude = ca_bundle_path().unwrap_or_default();
+            let Some(sys_pem) = read_system_ca_bundle_pem(exclude_dir.as_deref(), &exclude) else {
+                return Vec::new();
+            };
+            CertificateDer::pem_slice_iter(sys_pem.as_bytes())
+                .filter_map(Result::ok)
+                .collect()
+        })
+        .as_slice()
+}
 
 /// Ensures `<state-dir>/tls/ca-bundle.pem` exists by merging OS root CA certificates with
 /// `runtree`'s local CA certificate atomically without requiring root privileges.
@@ -523,20 +575,14 @@ pub fn ensure_merged_ca_bundle() -> RuntreeResult<PathBuf> {
     ensure_merged_ca_bundle_in(&dir, None)
 }
 
-/// Builds a `rustls::RootCertStore` containing OS root CAs plus `runtree`'s local Root CA
+/// Builds a `rustls::RootCertStore` containing cached OS root CAs plus `runtree`'s local Root CA
 /// (`<state-dir>/tls/ca.pem`) when present and owned by the current user.
-pub(crate) fn load_verified_root_store() -> rustls::RootCertStore {
+/// Must be called from a blocking thread (`tokio::task::spawn_blocking`) on async paths.
+pub(crate) fn load_verified_root_store(local_ca_path: Option<&Path>) -> rustls::RootCertStore {
     let mut store = rustls::RootCertStore::empty();
-    let exclude = ca_bundle_path().unwrap_or_default();
-    if let Some(sys_pem) = read_system_ca_bundle_pem(&exclude) {
-        let certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_slice_iter(sys_pem.as_bytes())
-                .filter_map(Result::ok)
-                .collect();
-        store.add_parsable_certificates(certs);
-    }
-    if let Ok(local_ca_path) = ca_cert_path()
-        && let Ok(local_pem) = read_file_nofollow(&local_ca_path, false)
+    store.add_parsable_certificates(cached_system_root_certs().iter().cloned());
+    if let Some(local_ca_path) = local_ca_path
+        && let Ok(local_pem) = read_file_nofollow(local_ca_path, false)
     {
         let certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(local_pem.as_bytes())
@@ -547,9 +593,29 @@ pub(crate) fn load_verified_root_store() -> rustls::RootCertStore {
     store
 }
 
+pub(crate) fn current_local_ca_stamp() -> (Option<PathBuf>, Option<(u64, std::time::SystemTime)>) {
+    let Ok(path) = ca_cert_path() else {
+        return (None, None);
+    };
+    let stamp = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+    (Some(path), stamp)
+}
+
 pub(crate) fn ensure_merged_ca_bundle_in(
     dir: &Path,
     extra_cert: Option<&Path>,
+) -> RuntreeResult<PathBuf> {
+    let env_val = std::env::var("SSL_CERT_FILE").ok();
+    ensure_merged_ca_bundle_in_with_env(dir, extra_cert, env_val.as_deref())
+}
+
+pub(crate) fn ensure_merged_ca_bundle_in_with_env(
+    dir: &Path,
+    extra_cert: Option<&Path>,
+    ssl_cert_file: Option<&str>,
 ) -> RuntreeResult<PathBuf> {
     ensure_secure_dir(dir)?;
     let shared_bundle_path = dir.join("ca-bundle.pem");
@@ -587,7 +653,9 @@ pub(crate) fn ensure_merged_ca_bundle_in(
     };
 
     let mut merged = String::new();
-    if let Some(sys_pem) = read_system_ca_bundle_pem(&shared_bundle_path) {
+    if let Some(sys_pem) =
+        read_system_ca_bundle_pem_with_env(Some(dir), &shared_bundle_path, ssl_cert_file)
+    {
         merged.push_str(&sys_pem);
         if !merged.ends_with('\n') {
             merged.push('\n');
@@ -803,7 +871,7 @@ fn is_ca_trusted(cert_path: &Path) -> bool {
     }
 }
 
-/// Ensures the local CA exists and installs it into the OS root trust store (`runtree tls trust`).
+/// Ensures the local CA exists and installs it into the OS root trust store (`runtree daemon tls trust`).
 pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
@@ -826,7 +894,11 @@ pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
                 ca.cert_path.display()
             ),
             ExitCode::GeneralError,
-        ));
+        )
+        .with_hint(format!(
+            "Remove or repair {} so it is a regular file owned by your user, then retry `runtree daemon tls trust`.",
+            ca.cert_path.display()
+        )));
     }
     let cert_display = ca.cert_path.display().to_string();
 
@@ -858,7 +930,7 @@ pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
                 ExitCode::GeneralError,
             )
             .with_hint(format!(
-                "You can manually trust {cert_display} in Keychain Access or re-run `runtree tls trust`."
+                "You can manually trust {cert_display} in Keychain Access or re-run `runtree daemon tls trust`."
             )));
         }
     }

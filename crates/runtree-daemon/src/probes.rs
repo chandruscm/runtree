@@ -397,10 +397,25 @@ impl rustls::client::danger::ServerCertVerifier for LoopbackSelfSignedVerifier {
     }
 }
 
+type VerifiedProbeTlsKey = (
+    Option<std::path::PathBuf>,
+    Option<(u64, std::time::SystemTime)>,
+);
+
+struct CachedVerifiedProbeTls {
+    key: VerifiedProbeTlsKey,
+    config: Arc<rustls::ClientConfig>,
+}
+
+static VERIFIED_PROBE_TLS_CACHE: LazyLock<std::sync::Mutex<Option<CachedVerifiedProbeTls>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
 #[allow(deprecated)]
-fn build_verified_probe_tls_config() -> Arc<rustls::ClientConfig> {
+fn build_verified_probe_tls_config(
+    local_ca_path: Option<&std::path::Path>,
+) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let root_store = crate::tls::load_verified_root_store();
+    let root_store = crate::tls::load_verified_root_store(local_ca_path);
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default TLS protocol versions")
@@ -424,12 +439,36 @@ static LOOPBACK_PROBE_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock
     Arc::new(cfg)
 });
 
-pub(crate) fn probe_tls_config_for_peer(peer_ip: std::net::IpAddr) -> Arc<rustls::ClientConfig> {
+pub(crate) async fn probe_tls_config_for_peer(
+    peer_ip: std::net::IpAddr,
+) -> Arc<rustls::ClientConfig> {
     if peer_ip.is_loopback() {
-        LOOPBACK_PROBE_TLS_CONFIG.clone()
-    } else {
-        build_verified_probe_tls_config()
+        return LOOPBACK_PROBE_TLS_CONFIG.clone();
     }
+    tokio::task::spawn_blocking(|| {
+        let key = crate::tls::current_local_ca_stamp();
+        {
+            let guard = VERIFIED_PROBE_TLS_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.key == key
+            {
+                return Arc::clone(&cached.config);
+            }
+        }
+        let cfg = build_verified_probe_tls_config(key.0.as_deref());
+        let mut guard = VERIFIED_PROBE_TLS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedVerifiedProbeTls {
+            key,
+            config: Arc::clone(&cfg),
+        });
+        cfg
+    })
+    .await
+    .unwrap_or_else(|_| build_verified_probe_tls_config(None))
 }
 
 struct StagedHttpResponse {
@@ -878,7 +917,7 @@ async fn execute_staged_http_probe(
                         None,
                     )
                 })?;
-            let connector = TlsConnector::from(probe_tls_config_for_peer(peer_addr.ip()));
+            let connector = TlsConnector::from(probe_tls_config_for_peer(peer_addr.ip()).await);
             let tls_stream =
                 match tokio::time::timeout(rem, connector.connect(server_name, tcp_stream)).await {
                     Ok(Ok(s)) => s,
