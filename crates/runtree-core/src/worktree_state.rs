@@ -144,7 +144,18 @@ pub fn save_worktree_state(record: &WorktreeStateRecord) -> RuntreeResult<()> {
             ExitCode::GeneralError,
         ));
     }
-    let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o600));
+    if let Err(e) = tmp_file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp);
+        return Err(RuntreeError::new(
+            "WORKTREE_STATE_ERROR",
+            format!(
+                "Failed setting permissions on temp worktree state {}: {e}",
+                tmp.display()
+            ),
+            ExitCode::GeneralError,
+        ));
+    }
     drop(tmp_file);
     fs::rename(&tmp, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
