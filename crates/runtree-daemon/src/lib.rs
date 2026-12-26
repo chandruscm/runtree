@@ -3245,6 +3245,18 @@ print(msg)
         assert_eq!(shared_before, shared_after);
         assert!(!shared_after.contains("CUSTOM_REPO_CERT_DATA"));
 
+        // Even if SSL_CERT_FILE points at the custom bundle inside `tls_dir`, regenerating the
+        // shared bundle MUST ignore it and never copy the custom repo cert into `ca-bundle.pem`.
+        let custom_bundle_str = custom_bundle.to_string_lossy().to_string();
+        let rebuilt_shared =
+            tls::ensure_merged_ca_bundle_in_with_env(&tls_dir, None, Some(&custom_bundle_str))
+                .unwrap();
+        let rebuilt_text = std::fs::read_to_string(&rebuilt_shared).unwrap();
+        assert!(
+            !rebuilt_text.contains("CUSTOM_REPO_CERT_DATA"),
+            "shared CA bundle must not re-embed custom bundle via SSL_CERT_FILE"
+        );
+
         // DynamicSniResolver signs localhost, *.localhost, *.{tld}, and allowlisted routes,
         // but refuses to mint certificates for arbitrary external domains.
         let allowlist: tls::SniHostAllowlistFn =
@@ -3277,7 +3289,7 @@ print(msg)
         use tokio::io::AsyncWriteExt;
 
         // Spin up a self-signed TLS listener on loopback, then connect using the remote (non-loopback)
-        // verified ClientConfig (`probe_tls_config_for_peer(8.8.8.8)`) to prove untrusted certs fail!
+        // verified ClientConfig (`probe_tls_config_for_peer(93.184.216.34)`) to prove untrusted certs fail!
         let tmp = tempfile::tempdir().unwrap();
         let server_cfg =
             tls::build_tls_server_config_in(None, None, Some(tmp.path()), "localhost", None)
@@ -3294,7 +3306,7 @@ print(msg)
             }
         });
 
-        let remote_cfg = probes::probe_tls_config_for_peer("93.184.216.34".parse().unwrap());
+        let remote_cfg = probes::probe_tls_config_for_peer("93.184.216.34".parse().unwrap()).await;
         let connector = tokio_rustls::TlsConnector::from(remote_cfg);
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();

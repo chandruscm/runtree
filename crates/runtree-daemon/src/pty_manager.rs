@@ -2936,13 +2936,19 @@ fn cleanup_reaped_pgid_sync(old_pgid: u32) {
     }
 }
 
+fn is_root_unreaped(pane_arc: &Arc<Mutex<ManagedPane>>) -> bool {
+    pane_arc
+        .lock()
+        .map(|g| g.info.running && !g.restarting)
+        .unwrap_or(false)
+}
+
 fn tree_still_alive(
     pane_arc: &Arc<Mutex<ManagedPane>>,
     root_pid: u32,
     tracked_pids: &BTreeSet<u32>,
 ) -> bool {
-    let root_running = pane_arc.lock().map(|g| g.info.running).unwrap_or(false);
-    if root_running {
+    if is_root_unreaped(pane_arc) {
         return true;
     }
     if pgid_has_members(root_pid) {
@@ -2983,7 +2989,7 @@ async fn stop_and_remove_pane_inner(
             g.info.pid,
             g.stop_signal,
             g.stop_timeout_ms,
-            g.info.running,
+            g.info.running && !g.restarting,
             g.info.kind,
             g.info.deployment_key(),
             g.info.service_id.clone(),
@@ -3048,17 +3054,20 @@ async fn stop_and_remove_pane_inner(
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if tree_still_alive(&pane_arc, pid, &tracked) {
-                if pane_arc.lock().map(|g| g.info.running).unwrap_or(false)
-                    && let Ok(extra) = tokio::task::spawn_blocking(move || {
+                if is_root_unreaped(&pane_arc) {
+                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
                         SystemProcessSnapshot::capture_descendants(&[pid])
                     })
                     .await
-                {
-                    for p in extra {
-                        if p > 1 && p != my_pid {
-                            tracked.insert(p);
+                    {
+                        for p in extra {
+                            if p > 1 && p != my_pid {
+                                tracked.insert(p);
+                            }
                         }
                     }
+                } else {
+                    tracked.remove(&pid);
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGKILL);
                 let kill_wait_ms = timeout_override_ms
@@ -3106,17 +3115,20 @@ async fn stop_and_remove_pane_inner(
             }
 
             if term_wait_ms > 0 && tree_still_alive(&pane_arc, pid, &tracked) {
-                if pane_arc.lock().map(|g| g.info.running).unwrap_or(false)
-                    && let Ok(extra) = tokio::task::spawn_blocking(move || {
+                if is_root_unreaped(&pane_arc) {
+                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
                         SystemProcessSnapshot::capture_descendants(&[pid])
                     })
                     .await
-                {
-                    for p in extra {
-                        if p > 1 && p != my_pid {
-                            tracked.insert(p);
+                    {
+                        for p in extra {
+                            if p > 1 && p != my_pid {
+                                tracked.insert(p);
+                            }
                         }
                     }
+                } else {
+                    tracked.remove(&pid);
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGTERM);
                 let term_deadline = tokio_deadline_ms(term_wait_ms);
@@ -3127,17 +3139,20 @@ async fn stop_and_remove_pane_inner(
                 }
             }
             if tree_still_alive(&pane_arc, pid, &tracked) {
-                if pane_arc.lock().map(|g| g.info.running).unwrap_or(false)
-                    && let Ok(extra) = tokio::task::spawn_blocking(move || {
+                if is_root_unreaped(&pane_arc) {
+                    if let Ok(extra) = tokio::task::spawn_blocking(move || {
                         SystemProcessSnapshot::capture_descendants(&[pid])
                     })
                     .await
-                {
-                    for p in extra {
-                        if p > 1 && p != my_pid {
-                            tracked.insert(p);
+                    {
+                        for p in extra {
+                            if p > 1 && p != my_pid {
+                                tracked.insert(p);
+                            }
                         }
                     }
+                } else {
+                    tracked.remove(&pid);
                 }
                 signal_process_tree(pid, &tracked, Signal::SIGKILL);
                 let kill_deadline = tokio_deadline_ms(kill_wait_ms);

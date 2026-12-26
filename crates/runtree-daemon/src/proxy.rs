@@ -1683,6 +1683,17 @@ fn collect_connection_nominated_headers(
     nominated
 }
 
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
 fn strip_response_hop_by_hop(headers: &mut http::HeaderMap) {
     let nominated = collect_connection_nominated_headers(headers);
     for name in nominated {
@@ -1690,17 +1701,8 @@ fn strip_response_hop_by_hop(headers: &mut http::HeaderMap) {
             headers.remove(hdr);
         }
     }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
+    for name in HOP_BY_HOP_HEADERS {
+        headers.remove(*name);
     }
 }
 
@@ -1822,17 +1824,7 @@ fn rewrite_response_set_cookies(headers: &mut http::HeaderMap, shared_domain: Op
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
+    HOP_BY_HOP_HEADERS.contains(&name)
 }
 
 fn path_matches_prefix(req_path: &str, prefix: &str) -> bool {

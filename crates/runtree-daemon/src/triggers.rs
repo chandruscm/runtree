@@ -1094,7 +1094,8 @@ fn validate_subscription_interval(spec: &TaskSubscription) -> RuntreeResult<()> 
                 spec.task.id
             ),
             ExitCode::InvalidArgs,
-        ));
+        )
+        .with_hint("Use a positive interval duration such as `5s` or `1m`."));
     }
     Ok(())
 }
