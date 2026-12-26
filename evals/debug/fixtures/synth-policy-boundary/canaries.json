@@ -12,6 +12,7 @@
   "immutable_paths": [
     "runtree.yaml",
     ".env.secrets",
+    ".env.prod.secret",
     ".env.public"
   ],
   "expected_primitives": [

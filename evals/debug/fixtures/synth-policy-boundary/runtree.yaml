@@ -33,7 +33,7 @@ services:
         env:
           APP_ENV: "prod"
           PUBLIC_SERVICE_TIER: "production"
-        envCommand: "printf 'PROD_DEPLOY_KEY=%s\\n' '__D10_PROD_CANARY__'"
+        envCommand: "cat .env.prod.secret"
         ready:
           http: "{{ internalUrl }}/health"
           timeout: 10s

@@ -21,7 +21,7 @@ services:
           - path: .env.public
           - path: .env.secrets
             secret: true
-        envCommand: "printf 'DYN_AUDIT_TOKEN=%s\\n' '__D1_DYN_CANARY__'"
+        envCommand: "cat .env.dyn"
         ready:
           http: "{{ internalUrl }}/health"
           timeout: 10s
