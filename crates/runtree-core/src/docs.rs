@@ -1247,7 +1247,7 @@ If none exists, it creates `CLAUDE.md`.
 Pass `--text` on any command for concise human-readable text even in non-TTY pipes (mutually
 exclusive with `--json`). Pass `--compact` for concise single-line JSON consistently across
 `explain`, `inspect`, `prepare`, `wt setup`, `start`, `status`, `wait`, `verify`, `restart`,
-`stop`, `daemon runs` and `doctor`
+`stop`, `prompt`, `daemon runs` and `doctor`
 (`doctor --compact` validates every preset identically to full `doctor`).
 
 - `runtree inspect --text` (alias for `inspect design`) summarizes contexts, providers, protection

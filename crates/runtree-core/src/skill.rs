@@ -109,7 +109,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:15\n{}",
+        "guide:16\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -312,9 +312,10 @@ For help running the project locally use `runtree prompt onboard`. To investigat
         "## Observe and debug".to_string(),
         String::new(),
         "1. Start with `runtree logs --summary --id ID --text` for service states, log rates, and recent errors.".to_string(),
-        "2. Drill down with `runtree logs [SERVICES...] --id ID --text` using `--after CURSOR`, `logs mark NAME` / `--since-mark` / `--between A..B`, `--include-lifecycle`, `--since-restart`, `--exclude PATTERN`, `--grep PATTERN -B 2 -A 5`, `--count`, or `--plain`. Prefer bounded `--wait-for PATTERN --timeout 10s` / `--wait-quiet 500ms` over unbounded `-f` in non-interactive shells.".to_string(),
+        "2. Drill down with `runtree logs [SERVICES...] --id ID --text` (name specific services to skip noisy peers, or filter lines with `--exclude PATTERN`) using `--after CURSOR`, `logs mark NAME` / `--since-mark` / `--between A..B`, `--include-lifecycle`, `--since-restart`, `--grep PATTERN -B 2 -A 5`, `--count`, or `--plain`. Prefer bounded `--wait-for PATTERN --timeout 10s` / `--wait-quiet 500ms` over unbounded `-f` in non-interactive shells.".to_string(),
         "3. Reproduce and capture service logs in one call with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`.".to_string(),
-        "4. Rolled-back starts retain redacted crash logs in RAM for 15 minutes (`runtree logs --id ID --text` or `runtree prompt debug --id ID`).".to_string(),
+        "4. Rolled-back starts retain redacted crash logs in RAM for 15 minutes (`runtree logs --id ID --text` or `runtree prompt debug --id ID --compact`).".to_string(),
+        "5. After a fix, restart and re-verify directly: `runtree restart SERVICE --id ID --compact --json`, then `runtree verify --id ID --compact --json`.".to_string(),
     ];
     if has_proxy || has_on_demand_logs || has_memory_limit {
         debug_lines.push(String::new());

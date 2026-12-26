@@ -1643,4 +1643,16 @@ services:
     assert!(v02_guide.contains("limits.maxMemory"), "{v02_guide}");
     assert!(v02_guide.contains("memory-limit-exceeded"), "{v02_guide}");
     assert!(v02_guide.contains("staleTasks"), "{v02_guide}");
+    assert!(
+        v02_guide.contains("runtree restart SERVICE --id ID --compact --json"),
+        "{v02_guide}"
+    );
+    assert!(
+        v02_guide.contains("runtree verify --id ID --compact --json"),
+        "{v02_guide}"
+    );
+    assert!(
+        v02_guide.contains("runtree prompt debug --id ID --compact"),
+        "{v02_guide}"
+    );
 }
