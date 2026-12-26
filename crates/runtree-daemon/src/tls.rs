@@ -29,7 +29,7 @@ pub struct LocalCa {
 
 fn local_ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params
         .distinguished_name
         .push(DnType::CommonName, "runtree Local Development CA");
@@ -39,6 +39,66 @@ fn local_ca_params() -> CertificateParams {
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.use_authority_key_identifier_extension = true;
     params
+}
+
+fn read_file_nofollow(path: &Path, require_private_key_mode: bool) -> RuntreeResult<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            let code = if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                "INSECURE_PATH"
+            } else {
+                "TLS_CA_ERROR"
+            };
+            RuntreeError::new(
+                code,
+                format!("Failed reading {}: {e}", path.display()),
+                ExitCode::GeneralError,
+            )
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed inspecting {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+    let my_uid = nix::unistd::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != my_uid {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!(
+                "Refusing to use TLS file {} not owned by current user",
+                path.display()
+            ),
+            ExitCode::GeneralError,
+        ));
+    }
+    if require_private_key_mode && meta.mode() & 0o077 != 0 {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!(
+                "Refusing to read overly permissive CA private key {} (expected mode 0600)",
+                path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+        .with_hint(format!("Run `chmod 600 {}` and retry.", path.display())));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|e| {
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed reading {}: {e}", path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+    Ok(content)
 }
 
 /// Ensures `~/.runtree/tls/ca.pem` & `ca-key.pem` exist, generating a persistent local Root CA once.
@@ -52,21 +112,9 @@ pub(crate) fn ensure_local_ca_in(dir: &std::path::Path) -> RuntreeResult<LocalCa
     let cert_p = dir.join("ca.pem");
     let key_p = dir.join("ca-key.pem");
 
-    if cert_p.is_file() && key_p.is_file() {
-        let cert_pem = fs::read_to_string(&cert_p).map_err(|e| {
-            RuntreeError::new(
-                "TLS_CA_ERROR",
-                format!("Failed reading {}: {e}", cert_p.display()),
-                ExitCode::GeneralError,
-            )
-        })?;
-        let key_pem = fs::read_to_string(&key_p).map_err(|e| {
-            RuntreeError::new(
-                "TLS_CA_ERROR",
-                format!("Failed reading {}: {e}", key_p.display()),
-                ExitCode::GeneralError,
-            )
-        })?;
+    if fs::symlink_metadata(&cert_p).is_ok() && fs::symlink_metadata(&key_p).is_ok() {
+        let cert_pem = read_file_nofollow(&cert_p, false)?;
+        let key_pem = read_file_nofollow(&key_p, true)?;
         let key_pair = KeyPair::from_pem(&key_pem).map_err(|e| {
             RuntreeError::new(
                 "TLS_CA_ERROR",
@@ -120,18 +168,35 @@ pub(crate) fn ensure_local_ca_in(dir: &std::path::Path) -> RuntreeResult<LocalCa
         )
     })?;
 
-    fs::write(&cert_p, cert.pem()).map_err(|e| {
-        RuntreeError::new(
-            "TLS_CA_ERROR",
-            format!("Failed writing CA cert: {e}"),
-            ExitCode::GeneralError,
-        )
-    })?;
+    {
+        let mut cert_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .mode(0o644)
+            .open(&cert_p)
+            .map_err(|e| {
+                RuntreeError::new(
+                    "TLS_CA_ERROR",
+                    format!("Failed creating CA cert: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?;
+        cert_file.write_all(cert.pem().as_bytes()).map_err(|e| {
+            RuntreeError::new(
+                "TLS_CA_ERROR",
+                format!("Failed writing CA cert: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+    }
     {
         let mut key_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
             .mode(0o600)
             .open(&key_p)
             .map_err(|e| {
@@ -151,8 +216,20 @@ pub(crate) fn ensure_local_ca_in(dir: &std::path::Path) -> RuntreeResult<LocalCa
                 )
             })?;
     }
-    let _ = fs::set_permissions(&key_p, fs::Permissions::from_mode(0o600));
-    let _ = fs::set_permissions(&cert_p, fs::Permissions::from_mode(0o644));
+    fs::set_permissions(&key_p, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed setting permissions on CA key: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
+    fs::set_permissions(&cert_p, fs::Permissions::from_mode(0o644)).map_err(|e| {
+        RuntreeError::new(
+            "TLS_CA_ERROR",
+            format!("Failed setting permissions on CA cert: {e}"),
+            ExitCode::GeneralError,
+        )
+    })?;
 
     let cert_der = cert.der().clone();
     Ok(LocalCa {
@@ -199,11 +276,19 @@ impl BoundedCertCache {
     }
 }
 
+pub type SniHostAllowlistFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// On-the-fly SNI certificate resolver that mints & caches per-hostname leaf certificates
-/// signed by `runtree`'s local Root CA (supporting arbitrarily deep `*.localhost` / `*.test` subdomains).
-/// Bounded to `MAX_CERT_CACHE_ENTRIES` entries (FIFO eviction) so arbitrary SNI hostnames cannot leak RAM.
+/// signed by `runtree`'s local Root CA for local development hosts (`localhost`, `*.localhost`,
+/// loopback IPs, `*.<tld>`) and actively registered proxy routes.
+/// Reuses one daemon-ephemeral leaf keypair and caps the cache at `MAX_CERT_CACHE_ENTRIES`
+/// so uncached SNI handshakes cannot exhaust CPU or RAM or mint certs for arbitrary domains.
 pub struct DynamicSniResolver {
     ca: LocalCa,
+    leaf_key: KeyPair,
+    leaf_signing_key: Arc<dyn rustls::sign::SigningKey>,
+    allowed_tld: String,
+    extra_host_allowlist: Option<SniHostAllowlistFn>,
     cache: Mutex<BoundedCertCache>,
 }
 
@@ -211,20 +296,79 @@ impl std::fmt::Debug for DynamicSniResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DynamicSniResolver")
             .field("ca_path", &self.ca.cert_path)
+            .field("allowed_tld", &self.allowed_tld)
             .finish()
     }
 }
 
 impl DynamicSniResolver {
     pub fn new(ca: LocalCa) -> Self {
-        Self {
+        Self::with_allowlist(ca, "localhost".to_string(), None)
+            .expect("generate ephemeral leaf TLS keypair")
+    }
+
+    pub fn with_allowlist(
+        ca: LocalCa,
+        allowed_tld: String,
+        extra_host_allowlist: Option<SniHostAllowlistFn>,
+    ) -> RuntreeResult<Self> {
+        let leaf_key = KeyPair::generate().map_err(|e| {
+            RuntreeError::new(
+                "TLS_CONFIG_ERROR",
+                format!("Failed generating ephemeral leaf TLS keypair: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+        let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der()).map_err(|e| {
+            RuntreeError::new(
+                "TLS_CONFIG_ERROR",
+                format!("Invalid leaf key DER: {e}"),
+                ExitCode::GeneralError,
+            )
+        })?;
+        let leaf_signing_key =
+            rustls::crypto::ring::sign::any_supported_type(&key_der).map_err(|e| {
+                RuntreeError::new(
+                    "TLS_CONFIG_ERROR",
+                    format!("Unsupported leaf signing key: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?;
+        Ok(Self {
             ca,
+            leaf_key,
+            leaf_signing_key,
+            allowed_tld: allowed_tld
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase(),
+            extra_host_allowlist,
             cache: Mutex::new(BoundedCertCache::new()),
-        }
+        })
     }
 
     pub fn cached_len(&self) -> usize {
         self.cache.lock().map(|g| g.map.len()).unwrap_or(0)
+    }
+
+    fn is_allowed_sni_host(&self, host: &str) -> bool {
+        if host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            return true;
+        }
+        if !self.allowed_tld.is_empty() && host.ends_with(&format!(".{}", self.allowed_tld)) {
+            return true;
+        }
+        if let Some(ref check) = self.extra_host_allowlist
+            && check(host)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn resolve_for_host(&self, raw_host: &str) -> Option<Arc<CertifiedKey>> {
@@ -238,6 +382,9 @@ impl DynamicSniResolver {
         } else {
             raw_host.to_ascii_lowercase()
         };
+        if !self.is_allowed_sni_host(&host) {
+            return None;
+        }
         if let Ok(guard) = self.cache.lock()
             && let Some(existing) = guard.get(&host)
         {
@@ -260,18 +407,15 @@ impl DynamicSniResolver {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             params.subject_alt_names = vec![SanType::IpAddress(ip)];
         }
-        let leaf_key = KeyPair::generate().map_err(|e| e.to_string())?;
         let leaf_cert = params
-            .signed_by(&leaf_key, &self.ca.cert, &self.ca.key_pair)
+            .signed_by(&self.leaf_key, &self.ca.cert, &self.ca.key_pair)
             .map_err(|e| e.to_string())?;
 
-        let key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
-            .map_err(|e| format!("Invalid leaf key DER: {e}"))?;
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der)
-            .map_err(|e| format!("Unsupported signing key: {e}"))?;
-
         let chain = vec![leaf_cert.der().clone(), self.ca.cert_der.clone()];
-        Ok(Arc::new(CertifiedKey::new(chain, signing_key)))
+        Ok(Arc::new(CertifiedKey::new(
+            chain,
+            Arc::clone(&self.leaf_signing_key),
+        )))
     }
 }
 
@@ -379,12 +523,39 @@ pub fn ensure_merged_ca_bundle() -> RuntreeResult<PathBuf> {
     ensure_merged_ca_bundle_in(&dir, None)
 }
 
+/// Builds a `rustls::RootCertStore` containing OS root CAs plus `runtree`'s local Root CA
+/// (`<state-dir>/tls/ca.pem`) when present and owned by the current user.
+pub(crate) fn load_verified_root_store() -> rustls::RootCertStore {
+    let mut store = rustls::RootCertStore::empty();
+    let exclude = ca_bundle_path().unwrap_or_default();
+    if let Some(sys_pem) = read_system_ca_bundle_pem(&exclude) {
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(sys_pem.as_bytes())
+                .filter_map(Result::ok)
+                .collect();
+        store.add_parsable_certificates(certs);
+    }
+    if let Ok(local_ca_path) = ca_cert_path()
+        && let Ok(local_pem) = read_file_nofollow(&local_ca_path, false)
+    {
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(local_pem.as_bytes())
+                .filter_map(Result::ok)
+                .collect();
+        store.add_parsable_certificates(certs);
+    }
+    store
+}
+
 pub(crate) fn ensure_merged_ca_bundle_in(
     dir: &Path,
     extra_cert: Option<&Path>,
 ) -> RuntreeResult<PathBuf> {
     ensure_secure_dir(dir)?;
-    let bundle_path = dir.join("ca-bundle.pem");
+    let shared_bundle_path = dir.join("ca-bundle.pem");
+    let local_ca_path = dir.join("ca.pem");
+    let is_custom_cert = extra_cert.is_some_and(|p| !is_same_file(p, &local_ca_path));
+
     let local_pem = if let Some(cert_p) = extra_cert {
         fs::read_to_string(cert_p).map_err(|e| {
             RuntreeError::new(
@@ -398,17 +569,25 @@ pub(crate) fn ensure_merged_ca_bundle_in(
         })?
     } else {
         let ca = ensure_local_ca_in(dir)?;
-        fs::read_to_string(&ca.cert_path).map_err(|e| {
-            RuntreeError::new(
-                "TLS_CA_ERROR",
-                format!("Failed reading {}: {e}", ca.cert_path.display()),
-                ExitCode::GeneralError,
-            )
-        })?
+        read_file_nofollow(&ca.cert_path, false)?
+    };
+
+    // Never overwrite the shared machine-wide `ca-bundle.pem` with a repository-supplied custom
+    // certificate; write custom-cert bundles to a content-addressed path instead.
+    let bundle_path = if is_custom_cert {
+        let digest = ring::digest::digest(&ring::digest::SHA256, local_pem.as_bytes());
+        let mut hex = String::with_capacity(16);
+        for b in &digest.as_ref()[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        dir.join(format!("ca-bundle-custom-{hex}.pem"))
+    } else {
+        shared_bundle_path.clone()
     };
 
     let mut merged = String::new();
-    if let Some(sys_pem) = read_system_ca_bundle_pem(&bundle_path) {
+    if let Some(sys_pem) = read_system_ca_bundle_pem(&shared_bundle_path) {
         merged.push_str(&sys_pem);
         if !merged.ends_with('\n') {
             merged.push('\n');
@@ -426,6 +605,7 @@ pub(crate) fn ensure_merged_ca_bundle_in(
         let mut f = OpenOptions::new()
             .create_new(true)
             .write(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
             .mode(0o644)
             .open(&tmp_path)
             .map_err(|e| {
@@ -446,7 +626,15 @@ pub(crate) fn ensure_merged_ca_bundle_in(
                 ExitCode::GeneralError,
             )
         })?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
+        f.set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                RuntreeError::new(
+                    "TLS_CA_ERROR",
+                    format!("Failed setting permissions on merged CA bundle: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?;
     }
     fs::rename(&tmp_path, &bundle_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
@@ -467,13 +655,15 @@ pub fn build_tls_server_config(
     custom_cert: Option<&str>,
     custom_key: Option<&str>,
 ) -> RuntreeResult<Arc<ServerConfig>> {
-    build_tls_server_config_in(custom_cert, custom_key, None)
+    build_tls_server_config_in(custom_cert, custom_key, None, "localhost", None)
 }
 
 pub(crate) fn build_tls_server_config_in(
     custom_cert: Option<&str>,
     custom_key: Option<&str>,
     ca_dir: Option<&std::path::Path>,
+    allowed_tld: &str,
+    extra_host_allowlist: Option<SniHostAllowlistFn>,
 ) -> RuntreeResult<Arc<ServerConfig>> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -547,7 +737,11 @@ pub(crate) fn build_tls_server_config_in(
                 ca
             }
         };
-        let resolver = Arc::new(DynamicSniResolver::new(ca));
+        let resolver = Arc::new(DynamicSniResolver::with_allowlist(
+            ca,
+            allowed_tld.to_string(),
+            extra_host_allowlist,
+        )?);
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| {
@@ -611,8 +805,30 @@ fn is_ca_trusted(cert_path: &Path) -> bool {
 
 /// Ensures the local CA exists and installs it into the OS root trust store (`runtree tls trust`).
 pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
     let ca = ensure_local_ca()?;
-    let cert_str = ca.cert_path.to_string_lossy().to_string();
+    let meta = fs::symlink_metadata(&ca.cert_path).map_err(|e| {
+        RuntreeError::new(
+            "TLS_TRUST_ERROR",
+            format!("Failed inspecting {}: {e}", ca.cert_path.display()),
+            ExitCode::GeneralError,
+        )
+    })?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err(RuntreeError::new(
+            "INSECURE_PATH",
+            format!(
+                "Refusing to install unsafe CA certificate path {}",
+                ca.cert_path.display()
+            ),
+            ExitCode::GeneralError,
+        ));
+    }
+    let cert_display = ca.cert_path.display().to_string();
 
     #[cfg(target_os = "macos")]
     {
@@ -625,8 +841,8 @@ pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
                 "trustRoot",
                 "-k",
                 "/Library/Keychains/System.keychain",
-                &cert_str,
             ])
+            .arg(&ca.cert_path)
             .status()
             .map_err(|e| {
                 RuntreeError::new(
@@ -642,31 +858,32 @@ pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
                 ExitCode::GeneralError,
             )
             .with_hint(format!(
-                "You can manually trust {cert_str} in Keychain Access or re-run `runtree tls trust`."
+                "You can manually trust {cert_display} in Keychain Access or re-run `runtree tls trust`."
             )));
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let escaped = cert_str.replace('\'', "'\\''");
+        // Pass the certificate path as positional argument `$1` (raw OsStr) to avoid
+        // shell string interpolation and lossy UTF-8 conversion.
         let shell_script = if Path::new("/usr/local/share/ca-certificates").is_dir() {
-            format!(
-                "cp '{escaped}' /usr/local/share/ca-certificates/runtree-local-ca.crt && update-ca-certificates"
-            )
+            "cp -- \"$1\" /usr/local/share/ca-certificates/runtree-local-ca.crt && update-ca-certificates"
         } else if Path::new("/etc/pki/ca-trust/source/anchors").is_dir() {
-            format!(
-                "cp '{escaped}' /etc/pki/ca-trust/source/anchors/runtree-local-ca.crt && update-ca-trust extract"
-            )
+            "cp -- \"$1\" /etc/pki/ca-trust/source/anchors/runtree-local-ca.crt && update-ca-trust extract"
         } else {
-            format!("trust anchor '{escaped}'")
+            "trust anchor -- \"$1\""
         };
         let is_root = nix::unistd::Uid::effective().is_root();
         let status = if is_root {
-            Command::new("sh").args(["-c", &shell_script]).status()
+            Command::new("sh")
+                .args(["-c", shell_script, "_"])
+                .arg(&ca.cert_path)
+                .status()
         } else {
             Command::new("sudo")
-                .args(["sh", "-c", &shell_script])
+                .args(["sh", "-c", shell_script, "_"])
+                .arg(&ca.cert_path)
                 .status()
         }
         .map_err(|e| {
@@ -683,7 +900,7 @@ pub fn trust_local_ca() -> RuntreeResult<PathBuf> {
                 ExitCode::GeneralError,
             )
             .with_hint(format!(
-                "You can manually trust {cert_str} via update-ca-certificates / update-ca-trust / trust anchor."
+                "You can manually trust {cert_display} via update-ca-certificates / update-ca-trust / trust anchor."
             )));
         }
     }

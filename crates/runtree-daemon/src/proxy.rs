@@ -508,7 +508,16 @@ impl TrafficStore {
         extra_secrets: Option<&SensitiveValues>,
     ) -> TrafficRecord {
         let pane_id = route.and_then(|r| r.pane_id.clone());
-        let path = self.scrub_target(pane_id.as_deref(), raw_path_and_query, extra_secrets);
+        let mut path = self.scrub_target(pane_id.as_deref(), raw_path_and_query, extra_secrets);
+        const MAX_TRAFFIC_PATH_BYTES: usize = 4096;
+        if path.len() > MAX_TRAFFIC_PATH_BYTES {
+            let mut end = MAX_TRAFFIC_PATH_BYTES.saturating_sub(3);
+            while end > 0 && !path.is_char_boundary(end) {
+                end -= 1;
+            }
+            path.truncate(end);
+            path.push_str("...");
+        }
         let upstream_error =
             upstream_error.map(|e| self.scrub_text(pane_id.as_deref(), &e, extra_secrets));
         let rec = TrafficRecord {
@@ -1295,11 +1304,19 @@ impl ProxyManager {
             let cert_path = req.cert_path.clone();
             let key_path = req.key_path.clone();
             let tls_dir_override = self.tls_dir_override.clone();
+            let allowed_tld = tld.clone();
+            let routes_for_sni = Arc::clone(&self.routes);
+            let sni_allowlist: crate::tls::SniHostAllowlistFn = Arc::new(move |host: &str| {
+                let guard = routes_for_sni.read().unwrap_or_else(|e| e.into_inner());
+                guard.by_host.contains_key(host) || guard.by_public_host.contains_key(host)
+            });
             let cfg = tokio::task::spawn_blocking(move || {
                 build_tls_server_config_in(
                     cert_path.as_deref(),
                     key_path.as_deref(),
                     tls_dir_override.as_deref(),
+                    &allowed_tld,
+                    Some(sni_allowlist),
                 )
             })
             .await
@@ -1414,6 +1431,7 @@ fn spawn_proxy_accept_loop(
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
@@ -1513,31 +1531,64 @@ impl Default for ProxyManager {
 
 fn normalize_host_authority(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
     let host = if let Some(rest) = trimmed.strip_prefix('[') {
         let (bracketed, after) = rest.split_once(']')?;
-        if !after.is_empty() && !after.starts_with(':') {
+        if let Some(port_str) = after.strip_prefix(':') {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        } else if !after.is_empty() {
             return None;
         }
+        bracketed.parse::<std::net::Ipv6Addr>().ok()?;
         bracketed
     } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
         trimmed
+    } else if let Some((h, port_str)) = trimmed.split_once(':') {
+        if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            return None;
+        }
+        h
     } else {
-        trimmed.split(':').next()?
+        trimmed
     };
     let clean = host.trim().to_ascii_lowercase();
-    if clean.is_empty() { None } else { Some(clean) }
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 fn extract_request_host(req: &Request<Incoming>) -> Option<String> {
-    let raw = req
-        .headers()
-        .get(HOST)
-        .and_then(|h| h.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.as_str()))?;
-    normalize_host_authority(raw)
+    let mut host_headers = req.headers().get_all(HOST).iter();
+    let first_header = host_headers.next();
+    // Reject duplicate Host headers (RFC 9112 §3.2) to prevent request smuggling.
+    if host_headers.next().is_some() {
+        return None;
+    }
+    let header_host = match first_header {
+        Some(val) => Some(normalize_host_authority(val.to_str().ok()?)?),
+        None => None,
+    };
+    let uri_host = match req.uri().authority() {
+        Some(auth) => Some(normalize_host_authority(auth.as_str())?),
+        None => None,
+    };
+    match (header_host, uri_host) {
+        (Some(h), Some(u)) if h != u => None,
+        (Some(h), _) => Some(h),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1586,6 +1637,10 @@ fn resolve_forwarded_proto(
     trust_forwarded_proto: bool,
     route_url: &str,
 ) -> &'static str {
+    // Never allow a client header to downgrade an actual TLS connection to `http`.
+    if is_https {
+        return "https";
+    }
     if trust_forwarded_proto && let Some(first) = raw_header.and_then(|h| h.split(',').next()) {
         let token = first.trim();
         if token.eq_ignore_ascii_case("https") {
@@ -1595,7 +1650,7 @@ fn resolve_forwarded_proto(
             return "http";
         }
     }
-    if is_https || (trust_forwarded_proto && route_url.starts_with("https://")) {
+    if trust_forwarded_proto && route_url.starts_with("https://") {
         "https"
     } else {
         "http"
@@ -1611,21 +1666,80 @@ fn cookie_domain_matches_host(domain: &str, host: &str) -> bool {
     h == dom || h.ends_with(&format!(".{dom}"))
 }
 
-fn is_upgrade_request(req: &Request<Incoming>) -> bool {
-    if req.headers().contains_key(UPGRADE) {
-        return true;
+fn collect_connection_nominated_headers(
+    headers: &http::HeaderMap,
+) -> std::collections::HashSet<String> {
+    let mut nominated = std::collections::HashSet::new();
+    for val in headers.get_all(CONNECTION) {
+        if let Ok(raw) = val.to_str() {
+            for token in raw.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    nominated.insert(t);
+                }
+            }
+        }
     }
-    req.headers()
-        .get(CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase().contains("upgrade"))
-        .unwrap_or(false)
+    nominated
+}
+
+fn strip_response_hop_by_hop(headers: &mut http::HeaderMap) {
+    let nominated = collect_connection_nominated_headers(headers);
+    for name in nominated {
+        if let Ok(hdr) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hdr);
+        }
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// Returns `true` strictly for valid HTTP/1.1 `GET` WebSocket upgrades with an exact
+/// `Connection: upgrade` token and no request body (`Content-Length` > 0 or `Transfer-Encoding`).
+fn is_upgrade_request(req: &Request<Incoming>) -> bool {
+    if req.version() != http::Version::HTTP_11 || req.method() != http::Method::GET {
+        return false;
+    }
+    if req.headers().contains_key(http::header::TRANSFER_ENCODING) {
+        return false;
+    }
+    if let Some(cl) = req.headers().get(http::header::CONTENT_LENGTH)
+        && cl.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok()) != Some(0)
+    {
+        return false;
+    }
+    let has_websocket_upgrade = req.headers().get_all(UPGRADE).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+        })
+    });
+    if !has_websocket_upgrade {
+        return false;
+    }
+    req.headers().get_all(CONNECTION).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    })
 }
 
 /// Rewrites an upstream `Set-Cookie` header value so browser cookies are shared across all
 /// proxy-mode worktrees of the same project (`Domain=<project>.<tld>`):
 /// - Preserves `__Host-` prefixed cookies untouched (RFC 6265bis forbids `Domain=` on `__Host-`).
-/// - Replaces an existing `Domain=` attribute when it targets `<shared_domain>` or a subdomain thereof.
+/// - Replaces matching `Domain=` attributes (deduplicating repeated `Domain=`) when they target
+///   `<shared_domain>` or a subdomain thereof.
 /// - Leaves cookies targeting unrelated external domains untouched.
 /// - Appends `; Domain=<shared_domain>` to host-only cookies.
 pub(crate) fn rewrite_set_cookie_domain(raw: &str, shared_domain: &str) -> String {
@@ -1661,10 +1775,12 @@ pub(crate) fn rewrite_set_cookie_domain(raw: &str, shared_domain: &str) -> Strin
         if let Some((k, v)) = trimmed.split_once('=')
             && k.trim().eq_ignore_ascii_case("domain")
         {
-            found_domain = true;
             let dom_val = v.trim().trim_start_matches('.').to_ascii_lowercase();
             if dom_val == target || dom_val.ends_with(&suffix) {
-                rebuilt.push(format!(" Domain={target}"));
+                if !found_domain {
+                    rebuilt.push(format!(" Domain={target}"));
+                    found_domain = true;
+                }
             } else {
                 // Explicit external domain — leave the entire header untouched
                 return raw.to_string();
@@ -2411,30 +2527,34 @@ async fn handle_proxy_request(
             );
         }
         RouteLookup::NotFound => {
-            let active_list: Vec<String> = {
-                let guard = routes.read().unwrap_or_else(|e| e.into_inner());
-                let mut items: Vec<String> = guard
-                    .by_host
-                    .values()
-                    .flat_map(|bucket| bucket.iter())
-                    .map(|r| {
-                        format!(
-                            "  - {} -> 127.0.0.1:{} ({}/{})",
-                            r.url, r.target_port, r.worktree_slug, r.service_id
-                        )
-                    })
-                    .collect();
-                items.sort();
-                items
-            };
-            let list_text = if active_list.is_empty() {
-                "  (no active routes)".to_string()
+            let body = if bind_is_loopback && remote_addr.ip().is_loopback() {
+                let active_list: Vec<String> = {
+                    let guard = routes.read().unwrap_or_else(|e| e.into_inner());
+                    let mut items: Vec<String> = guard
+                        .by_host
+                        .values()
+                        .flat_map(|bucket| bucket.iter())
+                        .map(|r| {
+                            format!(
+                                "  - {} -> 127.0.0.1:{} ({}/{})",
+                                r.url, r.target_port, r.worktree_slug, r.service_id
+                            )
+                        })
+                        .collect();
+                    items.sort();
+                    items
+                };
+                let list_text = if active_list.is_empty() {
+                    "  (no active routes)".to_string()
+                } else {
+                    active_list.join("\n")
+                };
+                format!(
+                    "404 Not Found — No runtree service registered for `{host}{req_path}`.\n\nActive runtree routes:\n{list_text}\n"
+                )
             } else {
-                active_list.join("\n")
+                "404 Not Found — No runtree service registered for this host.\n".to_string()
             };
-            let body = format!(
-                "404 Not Found — No runtree service registered for `{host}{req_path}`.\n\nActive runtree routes:\n{list_text}\n"
-            );
             return finish_error(
                 StatusCode::NOT_FOUND,
                 body,
@@ -2540,11 +2660,11 @@ async fn handle_proxy_request(
     let forwarded_host_header = forwarded_host_override
         .clone()
         .unwrap_or_else(|| orig_host.clone());
-    // Only honor incoming `X-Forwarded-Proto` for external fallback or public-domain traffic,
-    // strictly accepting `http` or `https` (first comma-separated token). When public or external
-    // fallback traffic arrives over plain HTTP (`RUNTREE_TLS=off`) for a route with an `https://`
-    // public URL, fall back to `https` without mislabeling direct local HTTP requests.
-    let trust_forwarded_proto = via_fallback || matched_via_public;
+    // Only honor incoming `X-Forwarded-Proto` for external/public tunnel traffic (never for
+    // direct local loopback fallback requests without an external host).
+    let trust_forwarded_proto = matched_via_public
+        || (via_fallback
+            && (!is_local_proxy_host(&host, &bind_host) || forwarded_host_override.is_some()));
     let forwarded_proto = resolve_forwarded_proto(
         req.headers()
             .get("x-forwarded-proto")
@@ -2564,6 +2684,7 @@ async fn handle_proxy_request(
         None => remote_addr.ip().to_string(),
     };
     let upgrade = is_upgrade_request(&req);
+    let connection_nominated = collect_connection_nominated_headers(req.headers());
 
     // Prepare upstream HTTP/1.1 connection
     let io = TokioIo::new(upstream_stream);
@@ -2602,7 +2723,10 @@ async fn handle_proxy_request(
         .uri(upstream_uri);
     for (k, v) in req.headers() {
         let lower = k.as_str().to_ascii_lowercase();
-        if !upgrade && is_hop_by_hop(&lower) {
+        if is_hop_by_hop(&lower) || connection_nominated.contains(&lower) {
+            continue;
+        }
+        if upgrade && matches!(lower.as_str(), "content-length" | "transfer-encoding") {
             continue;
         }
         if matches!(
@@ -2643,6 +2767,10 @@ async fn handle_proxy_request(
         );
 
     if upgrade {
+        // Re-inject normalized WebSocket upgrade headers after stripping all hop-by-hop headers.
+        out_builder = out_builder
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket");
         // Capture client upgrade handle BEFORE sending empty body upstream
         let client_upgrade = hyper::upgrade::on(&mut req);
         let upstream_req = match out_builder.body(full_body(Bytes::new())) {
@@ -2780,9 +2908,7 @@ async fn handle_proxy_request(
             Some(&route_secrets),
         );
         let (mut parts, body) = upstream_res.into_parts();
-        parts.headers.remove("transfer-encoding");
-        parts.headers.remove("connection");
-        parts.headers.remove("keep-alive");
+        strip_response_hop_by_hop(&mut parts.headers);
         rewrite_response_set_cookies(&mut parts.headers, effective_cookie_domain);
         decorate_proxy_response(
             &mut parts.headers,
@@ -2835,9 +2961,7 @@ async fn handle_proxy_request(
                 Some(&route_secrets),
             );
             let (mut parts, body) = upstream_res.into_parts();
-            parts.headers.remove("transfer-encoding");
-            parts.headers.remove("connection");
-            parts.headers.remove("keep-alive");
+            strip_response_hop_by_hop(&mut parts.headers);
             rewrite_response_set_cookies(&mut parts.headers, effective_cookie_domain);
             decorate_proxy_response(
                 &mut parts.headers,
@@ -3888,5 +4012,151 @@ mod tests {
         proxy_any.shutdown().await;
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_hardening_blocks_host_smuggling_xfp_downgrade_hop_by_hop_and_404_disclosure() {
+        // 1. Host authority parsing rejects userinfo (`@`), bad ports, and control/whitespace chars.
+        assert_eq!(
+            normalize_host_authority("api.localhost:8080"),
+            Some("api.localhost".into())
+        );
+        assert_eq!(normalize_host_authority("api.localhost:80@evil.com"), None);
+        assert_eq!(normalize_host_authority("api.localhost:notaport"), None);
+        assert_eq!(normalize_host_authority("api.localhost:99999"), None);
+        assert_eq!(normalize_host_authority("[::1]:8443"), Some("::1".into()));
+
+        // 2. X-Forwarded-Proto cannot downgrade an actual HTTPS listener to `http`.
+        assert_eq!(
+            resolve_forwarded_proto(Some("http"), true, true, "https://app.example.test"),
+            "https"
+        );
+        assert_eq!(
+            resolve_forwarded_proto(Some("https"), false, false, "http://api.localhost"),
+            "http"
+        );
+
+        // 3. Duplicate Set-Cookie Domain attributes are deduplicated cleanly.
+        assert_eq!(
+            rewrite_set_cookie_domain(
+                "sid=1; Domain=web.proj.localhost; Domain=api.proj.localhost; HttpOnly",
+                "proj.localhost"
+            ),
+            "sid=1; Domain=proj.localhost; HttpOnly"
+        );
+        assert_eq!(
+            rewrite_set_cookie_domain(
+                "sid=1; Domain=web.proj.localhost; Domain=evil.example.com",
+                "proj.localhost"
+            ),
+            "sid=1; Domain=web.proj.localhost; Domain=evil.example.com"
+        );
+
+        // 4. Live proxy checks: duplicate Host -> 400; h2c/POST-upgrade does not drop body or
+        //    bypass hop-by-hop stripping; Connection-nominated headers are stripped; non-loopback
+        //    404 omits route table disclosure; TrafficRecord.path is truncated at 4096 bytes.
+        let (upstream_port, task) = spawn_echo_upstream().await;
+        let proxy = ProxyManager::new();
+        let (_, _, port) = proxy
+            .ensure_listening(&EnsureProxyRequest {
+                https: false,
+                port: 0,
+                bind: Some("0.0.0.0".into()),
+                tld: Some("localhost".into()),
+                cert_path: None,
+                key_path: None,
+            })
+            .await
+            .unwrap();
+        proxy.register_route(RouteInfo {
+            hostname: "app.localhost".into(),
+            public_hostname: None,
+            path_prefix: None,
+            url: "http://app.localhost".into(),
+            target_port: upstream_port,
+            repo_root: "/repo".into(),
+            worktree_slug: "main".into(),
+            env_name: "local".into(),
+            service_id: "app".into(),
+            pane_id: None,
+            pid: None,
+            https: false,
+            is_default_fallback: true,
+            cookie_domain: None,
+            public_cookie_domain: None,
+            deployment_id: None,
+        });
+
+        // Duplicate Host -> 400 Bad Request
+        let dup_host = send_raw_http(
+            port,
+            "GET / HTTP/1.1\r\nHost: app.localhost\r\nHost: evil.localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(dup_host.starts_with("HTTP/1.1 400"), "{dup_host}");
+
+        // Connection-nominated custom header & Upgrade: h2c must be stripped and NOT treated as WS upgrade
+        let hop_res = send_raw_http(
+            port,
+            "GET /check HTTP/1.1\r\nHost: app.localhost\r\nConnection: close, X-Secret-Hop\r\nX-Secret-Hop: leaked\r\nUpgrade: h2c\r\n\r\n",
+        )
+        .await;
+        assert!(hop_res.starts_with("HTTP/1.1 200 OK"), "{hop_res}");
+        assert!(
+            !hop_res.contains("x-secret-hop:"),
+            "nominated hop-by-hop header leaked: {hop_res}"
+        );
+        assert!(
+            !hop_res.contains("upgrade: h2c"),
+            "h2c upgrade header leaked: {hop_res}"
+        );
+
+        // Direct loopback fallback on 127.0.0.1 must NOT trust spoofed X-Forwarded-Proto: https
+        let xfp_spoof = send_raw_http(
+            port,
+            "GET /check HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(xfp_spoof.starts_with("HTTP/1.1 200 OK"), "{xfp_spoof}");
+        assert!(
+            xfp_spoof.contains("x-forwarded-proto: http"),
+            "direct loopback fallback must not trust spoofed X-Forwarded-Proto: {xfp_spoof}"
+        );
+
+        // Non-loopback bind (`0.0.0.0`) 404 must NOT disclose active route list
+        let not_found = send_raw_http(
+            port,
+            "GET /missing HTTP/1.1\r\nHost: unknown.localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            not_found.starts_with("HTTP/1.1 404 Not Found"),
+            "{not_found}"
+        );
+        assert!(
+            !not_found.contains("Active runtree routes:"),
+            "non-loopback listener leaked active route table in 404: {not_found}"
+        );
+
+        // Overlong request path is truncated to <= 4096 bytes in TrafficStore
+        let huge_path = format!("/{}", "a".repeat(6000));
+        let rec = proxy.traffic.record_with_secrets(
+            "req-1".into(),
+            "00".repeat(16),
+            TrafficSource::Verify,
+            "GET".into(),
+            "app.localhost".into(),
+            &huge_path,
+            200,
+            1,
+            None,
+            None,
+            None,
+        );
+        assert!(rec.path.len() <= 4096, "path length was {}", rec.path.len());
+        assert!(rec.path.ends_with("..."));
+
+        proxy.shutdown().await;
+        task.abort();
     }
 }
