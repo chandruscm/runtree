@@ -354,12 +354,15 @@ struct PreparedHttpProbe {
     loopback_rewrites: Vec<runtree_protocol::LoopbackRewrite>,
 }
 
+/// Verifier strictly scoped to loopback peers (`127.0.0.1` / `::1`) so local dev servers
+/// with self-signed certificates work while still enforcing real cryptographic TLS 1.2/1.3
+/// handshake signature verification. Remote/non-loopback HTTPS probes NEVER use this verifier.
 #[derive(Debug)]
-struct NoCertVerify {
-    schemes: Vec<rustls::SignatureScheme>,
+struct LoopbackSelfSignedVerifier {
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
-impl rustls::client::danger::ServerCertVerifier for NoCertVerify {
+impl rustls::client::danger::ServerCertVerifier for LoopbackSelfSignedVerifier {
     fn verify_server_cert(
         &self,
         _end_entity: &rustls::pki_types::CertificateDer<'_>,
@@ -373,42 +376,61 @@ impl rustls::client::danger::ServerCertVerifier for NoCertVerify {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.schemes.clone()
+        self.algs.supported_schemes()
     }
 }
 
 #[allow(deprecated)]
-static PROBE_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+fn build_verified_probe_tls_config() -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let schemes = provider
-        .signature_verification_algorithms
-        .supported_schemes();
+    let root_store = crate::tls::load_verified_root_store();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+#[allow(deprecated)]
+static LOOPBACK_PROBE_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algs = provider.signature_verification_algorithms;
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default TLS protocol versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertVerify { schemes }))
+        .with_custom_certificate_verifier(Arc::new(LoopbackSelfSignedVerifier { algs }))
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(cfg)
 });
+
+pub(crate) fn probe_tls_config_for_peer(peer_ip: std::net::IpAddr) -> Arc<rustls::ClientConfig> {
+    if peer_ip.is_loopback() {
+        LOOPBACK_PROBE_TLS_CONFIG.clone()
+    } else {
+        build_verified_probe_tls_config()
+    }
+}
 
 struct StagedHttpResponse {
     status: u16,
@@ -497,7 +519,10 @@ async fn execute_staged_http_probe(
     sensitive: &SensitiveValues,
 ) -> Result<StagedHttpResponse, StagedHttpError> {
     let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + probe.timeout;
+    const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(probe.timeout.min(MAX_PROBE_TIMEOUT))
+        .unwrap_or_else(tokio::time::Instant::now);
     let mut current_url = probe.url.clone();
     let mut current_host_header = probe.host_header.clone();
     let mut current_method = initial_method.to_ascii_uppercase();
@@ -853,7 +878,7 @@ async fn execute_staged_http_probe(
                         None,
                     )
                 })?;
-            let connector = TlsConnector::from(PROBE_TLS_CONFIG.clone());
+            let connector = TlsConnector::from(probe_tls_config_for_peer(peer_addr.ip()));
             let tls_stream =
                 match tokio::time::timeout(rem, connector.connect(server_name, tcp_stream)).await {
                     Ok(Ok(s)) => s,
@@ -1660,7 +1685,12 @@ pub async fn wait_for_service_ready(ctx: &ReadyProbeContext<'_>) -> RuntreeResul
     let mut prepared_http = build_http_probe(ctx);
     let max_http_attempt = Duration::from_millis(ctx.ready.interval_ms.max(5_000));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(ctx.ready.timeout_ms);
+    const MAX_READY_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(
+            ctx.ready.timeout_ms.min(MAX_READY_TIMEOUT_MS),
+        ))
+        .unwrap_or_else(tokio::time::Instant::now);
     let interval = Duration::from_millis(ctx.ready.interval_ms.max(100));
     let mut sub_alive = ctx.runner_pane_id.is_some();
 

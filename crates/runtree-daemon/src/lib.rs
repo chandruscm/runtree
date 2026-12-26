@@ -3211,4 +3211,98 @@ print(msg)
             "hint missing timeout: 10m example: {hint}"
         );
     }
+
+    #[test]
+    fn tls_hardening_isolates_custom_ca_bundle_checks_key_mode_and_restricts_sni_signing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tls_dir = tmp.path().join("tls");
+        let ca = tls::ensure_local_ca_in(&tls_dir).unwrap();
+        let shared_bundle = tls::ensure_merged_ca_bundle_in(&tls_dir, None).unwrap();
+        assert_eq!(shared_bundle, tls_dir.join("ca-bundle.pem"));
+        let shared_before = std::fs::read_to_string(&shared_bundle).unwrap();
+
+        // Merging a repository-supplied custom cert writes to a distinct content-addressed bundle
+        // and MUST NOT overwrite the shared `ca-bundle.pem`.
+        let custom_cert_path = tmp.path().join("custom.pem");
+        std::fs::write(
+            &custom_cert_path,
+            "-----BEGIN CERTIFICATE-----\nCUSTOM_REPO_CERT_DATA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let custom_bundle =
+            tls::ensure_merged_ca_bundle_in(&tls_dir, Some(&custom_cert_path)).unwrap();
+        assert_ne!(custom_bundle, shared_bundle);
+        assert!(
+            custom_bundle
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ca-bundle-custom-")
+        );
+        let shared_after = std::fs::read_to_string(&shared_bundle).unwrap();
+        assert_eq!(shared_before, shared_after);
+        assert!(!shared_after.contains("CUSTOM_REPO_CERT_DATA"));
+
+        // DynamicSniResolver signs localhost, *.localhost, *.{tld}, and allowlisted routes,
+        // but refuses to mint certificates for arbitrary external domains.
+        let allowlist: tls::SniHostAllowlistFn =
+            std::sync::Arc::new(|h: &str| h == "preview.internal.example");
+        let resolver =
+            tls::DynamicSniResolver::with_allowlist(ca, "dev".into(), Some(allowlist)).unwrap();
+        assert!(resolver.resolve_for_host("localhost").is_some());
+        assert!(resolver.resolve_for_host("api.localhost").is_some());
+        assert!(resolver.resolve_for_host("app.dev").is_some());
+        assert!(
+            resolver
+                .resolve_for_host("preview.internal.example")
+                .is_some()
+        );
+        assert!(
+            resolver.resolve_for_host("accounts.google.com").is_none(),
+            "DynamicSniResolver must refuse arbitrary external SNI hostnames"
+        );
+
+        // Overly permissive `ca-key.pem` (mode 0644) must be rejected when reloading CA.
+        let key_path = tls_dir.join("ca-key.pem");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = tls::ensure_local_ca_in(&tls_dir).err().unwrap();
+        assert_eq!(err.code, "INSECURE_PATH");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_probe_rejects_untrusted_cert_when_using_remote_verified_tls_config() {
+        use tokio::io::AsyncWriteExt;
+
+        // Spin up a self-signed TLS listener on loopback, then connect using the remote (non-loopback)
+        // verified ClientConfig (`probe_tls_config_for_peer(8.8.8.8)`) to prove untrusted certs fail!
+        let tmp = tempfile::tempdir().unwrap();
+        let server_cfg =
+            tls::build_tls_server_config_in(None, None, Some(tmp.path()), "localhost", None)
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut tls_stream) = acceptor.accept(stream).await
+            {
+                let _ = tls_stream.shutdown().await;
+            }
+        });
+
+        let remote_cfg = probes::probe_tls_config_for_peer("93.184.216.34".parse().unwrap());
+        let connector = tokio_rustls::TlsConnector::from(remote_cfg);
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let res = connector.connect(server_name, stream).await;
+        assert!(
+            res.is_err(),
+            "remote verified probe TLS config must reject untrusted self-signed certificate"
+        );
+        server.abort();
+    }
 }
