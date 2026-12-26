@@ -143,6 +143,74 @@ pub(crate) fn probe_loopback_port_available(port: u16) -> io::Result<()> {
     probe_ipv6_loopback_port_available(port)
 }
 
+fn bind_reuseaddr_v4(ip: Ipv4Addr, port: u16) -> io::Result<()> {
+    let socket = TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(SocketAddr::from((ip, port)))?;
+    Ok(())
+}
+
+fn bind_reuseaddr_v6(ip: Ipv6Addr, port: u16) -> io::Result<()> {
+    match TcpSocket::new_v6() {
+        Ok(socket) => {
+            socket.set_reuseaddr(true)?;
+            match socket.bind(SocketAddr::from((ip, port))) {
+                Ok(()) => Ok(()),
+                Err(err) if is_ipv6_unavailable(&err) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) if is_ipv6_unavailable(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Disambiguates a Stage-1 `AddrInUse` on a fixed port: returns `true` when an
+/// active `LISTEN` socket holds `port` (loopback or wildcard, IPv4 or IPv6),
+/// and `false` when only `TIME_WAIT` or other non-listening sockets linger.
+fn has_active_fixed_port_listener(port: u16) -> bool {
+    if let Err(err) = bind_reuseaddr_v4(Ipv4Addr::LOCALHOST, port)
+        && err.kind() == io::ErrorKind::AddrInUse
+    {
+        return true;
+    }
+    if let Err(err) = bind_reuseaddr_v6(Ipv6Addr::LOCALHOST, port)
+        && err.kind() == io::ErrorKind::AddrInUse
+    {
+        return true;
+    }
+    let mut wildcard_permission_denied = false;
+    match bind_reuseaddr_v4(Ipv4Addr::UNSPECIFIED, port) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => return true,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            wildcard_permission_denied = true;
+        }
+        Err(_) => {}
+    }
+    match bind_reuseaddr_v6(Ipv6Addr::UNSPECIFIED, port) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => return true,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            wildcard_permission_denied = true;
+        }
+        Err(_) => {}
+    }
+    if wildcard_permission_denied {
+        if let Some(has_listener) =
+            runtree_core::process_probe::has_system_tcp_listener_on_port(port)
+        {
+            return has_listener;
+        }
+        let snap = SystemProcessSnapshot::capture();
+        if snap.probe_restricted {
+            return true;
+        }
+        return snap.listeners.iter().any(|l| l.port == port);
+    }
+    false
+}
+
 /// Checks whether a fixed port (`route.appPort` or `ports.<name>`) is already held
 /// by another active runtree pane or external OS listener, returning an actionable
 /// `PORT_IN_USE` (`exit 5`) conflict error with a source-accurate hint.
@@ -226,6 +294,7 @@ pub(crate) fn check_fixed_port_available_with_options(
 
     if let Err(err) = probe_loopback_port_available(fixed_port)
         && err.kind() == io::ErrorKind::AddrInUse
+        && has_active_fixed_port_listener(fixed_port)
     {
         let snap = SystemProcessSnapshot::capture();
         let ext = snap.listeners.iter().find(|l| l.port == fixed_port);
@@ -407,6 +476,88 @@ mod tests {
         assert_eq!(route_err.code, "PORT_IN_USE");
         let route_hint = route_err.hint.as_deref().unwrap_or_default();
         assert!(route_hint.contains("route.appPort"), "{route_hint}");
+    }
+
+    #[test]
+    fn fixed_port_check_allows_time_wait_sockets_while_rejecting_active_listeners() {
+        use std::io::Read as _;
+
+        // Active listeners on loopback and wildcard (IPv4 and IPv6) must still be rejected.
+        let v4_lo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let v4_lo_port = v4_lo.local_addr().unwrap().port();
+        assert_eq!(
+            check_fixed_port_available_against_panes(
+                &[],
+                None,
+                "api",
+                v4_lo_port,
+                FixedPortSource::RouteAppPort,
+            )
+            .unwrap_err()
+            .code,
+            "PORT_IN_USE"
+        );
+        drop(v4_lo);
+
+        if let Ok(v6_lo) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            let v6_lo_port = v6_lo.local_addr().unwrap().port();
+            assert_eq!(
+                check_fixed_port_available_against_panes(
+                    &[],
+                    None,
+                    "api",
+                    v6_lo_port,
+                    FixedPortSource::RouteAppPort,
+                )
+                .unwrap_err()
+                .code,
+                "PORT_IN_USE"
+            );
+            drop(v6_lo);
+        }
+
+        if let Ok(v6_wild) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+            let v6_wild_port = v6_wild.local_addr().unwrap().port();
+            assert_eq!(
+                check_fixed_port_available_against_panes(
+                    &[],
+                    None,
+                    "api",
+                    v6_wild_port,
+                    FixedPortSource::RouteAppPort,
+                )
+                .unwrap_err()
+                .code,
+                "PORT_IN_USE"
+            );
+            drop(v6_wild);
+        }
+
+        // Create a real TIME_WAIT socket on 127.0.0.1:port by having the server perform the
+        // active close before dropping the listener.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (server_conn, _) = listener.accept().unwrap();
+        drop(server_conn);
+        drop(listener);
+        let mut buf = [0u8; 1];
+        let _ = client.read(&mut buf);
+        drop(client);
+
+        // Even when the strict non-SO_REUSEADDR probe observes TIME_WAIT (`AddrInUse`),
+        // fixed-port preflight must recognize there is no active LISTEN socket and succeed.
+        assert!(
+            check_fixed_port_available_against_panes(
+                &[],
+                None,
+                "mysql",
+                port,
+                FixedPortSource::NamedPort("mysql"),
+            )
+            .is_ok(),
+            "fixed-port preflight must not reject TIME_WAIT sockets as PORT_IN_USE"
+        );
     }
 
     #[test]
