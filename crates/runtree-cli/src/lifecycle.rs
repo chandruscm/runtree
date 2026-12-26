@@ -2101,11 +2101,59 @@ pub(crate) async fn handle_verify_cmd(
     } = run;
 
     match cmd {
-        Commands::Verify { check, compact } => {
+        Commands::Verify {
+            check,
+            yes,
+            compact,
+        } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if !plan.protected.is_empty() {
+                let has_active_run = if loaded.machine.confirm_mode == ConfirmMode::AllowYes {
+                    let key = runtree_protocol::DeploymentKey::new(
+                        &ctx.repo_root,
+                        &plan.key(),
+                        &wt.path,
+                        runtree_protocol::ServiceScope::Run,
+                    );
+                    match DaemonClient::try_connect().await {
+                        Ok(Some(mut c)) => c
+                            .ping()
+                            .await
+                            .is_ok_and(|info| info.runs.iter().any(|r| r.key == key)),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !has_active_run {
+                    let subject = format!("Environment \"{env}\"");
+                    let decision = enforce_confirmation_policy(
+                        loaded.machine.confirm_mode,
+                        loaded.machine.confirm_mode_source.as_deref(),
+                        yes,
+                        is_tty_interactive(g_json),
+                        &subject,
+                        &plan.protected,
+                        &format!(
+                            "If authorized, re-run with `runtree verify {} {} --yes`.",
+                            worktree_arg(&wt.path),
+                            selector_arg(&env)
+                        ),
+                    )?;
+                    if decision == ConfirmationDecision::PromptInteractive {
+                        prompt_cli_confirmation(
+                            &format!("Run verification checks in protected environment \"{env}\"?"),
+                            "Confirm verify",
+                            &plan.protected,
+                            &subject,
+                        )?;
+                    }
+                }
+            }
             let verify_ctx =
                 resolve_verify_context(&loaded.config, &ctx.repo_root, wt, &env).await?;
             let mut resolved = verify_ctx.resolved;
@@ -2346,22 +2394,15 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
-            let resolved_dep = resolve_service_context(
-                &loaded.config,
-                &ctx.repo_root,
-                wt,
-                &env,
-                refresh_env,
-                true,
-            )
-            .await?;
+            let cat = runtree_core::composition::catalog(&loaded.config);
+            let _ = cat.resolve(&env)?;
 
             let picking = task.is_none() && is_tty_interactive(g_json);
             let mut flow = prompts::Flow::default();
             let prompt_error = |e: io::Error| {
                 RuntreeError::new("PROMPT_ERROR", e.to_string(), ExitCode::GeneralError)
             };
-            let (task_id, resolved_task) = loop {
+            let task_id = loop {
                 let task_id = match &task {
                     Some(t) => t.clone(),
                     None => {
@@ -2414,59 +2455,98 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
                     }
                 };
 
-                let resolved_task = resolve_task_with_overrides(
-                    &loaded.config,
-                    &resolved_dep,
-                    &task_id,
-                    &env_overrides,
-                )?;
-                if picking && !dry_run && resolved_task.confirm {
-                    let protected = runtree_core::composition::catalog(&loaded.config)
-                        .task_protected(&env, &task_id);
-                    let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
-                    let decision = match enforce_confirmation_policy(
-                        loaded.machine.confirm_mode,
-                        loaded.machine.confirm_mode_source.as_deref(),
-                        yes,
-                        true,
-                        &subject,
-                        &protected,
-                        &format!(
-                            "If authorized, run `{} run {task_id} {} --yes`.",
-                            commands.for_worktree(wt_path),
-                            selector_arg(&env)
-                        ),
-                    ) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            let _ = flow.finish();
-                            return Err(e);
-                        }
-                    };
-                    if decision == ConfirmationDecision::PromptInteractive {
-                        let context = if protected.is_empty() {
-                            vec![]
-                        } else {
-                            runtree_tui::menu::confirmation_targets(&protected)
+                if picking && !dry_run {
+                    let protected = cat.task_protected(&env, &task_id);
+                    if !protected.is_empty() {
+                        let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
+                        let decision = match enforce_confirmation_policy(
+                            loaded.machine.confirm_mode,
+                            loaded.machine.confirm_mode_source.as_deref(),
+                            yes,
+                            true,
+                            &subject,
+                            &protected,
+                            &format!(
+                                "If authorized, run `{} run {task_id} {} --yes`.",
+                                commands.for_worktree(wt_path),
+                                selector_arg(&env)
+                            ),
+                        ) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                let _ = flow.finish();
+                                return Err(e);
+                            }
                         };
-                        match flow
-                            .confirm(&format!("Run task {task_id}?"), "Run task", &context, false)
-                            .map_err(prompt_error)?
-                        {
-                            Some(true) => {}
-                            None if flow.retry() => continue,
-                            _ => {
-                                flow.finish().map_err(prompt_error)?;
-                                return Ok(ExitCode::Ok);
+                        if decision == ConfirmationDecision::PromptInteractive {
+                            let context = runtree_tui::menu::confirmation_targets(&protected);
+                            match flow
+                                .confirm(
+                                    &format!("Run task {task_id}?"),
+                                    "Run task",
+                                    &context,
+                                    false,
+                                )
+                                .map_err(prompt_error)?
+                            {
+                                Some(true) => {}
+                                None if flow.retry() => continue,
+                                _ => {
+                                    flow.finish().map_err(prompt_error)?;
+                                    return Ok(ExitCode::Ok);
+                                }
                             }
                         }
                     }
                 }
-                break (task_id, resolved_task);
+                break task_id;
             };
             flow.finish().map_err(prompt_error)?;
 
             let prefix = commands.for_worktree(wt_path);
+            if !dry_run && !picking {
+                let protected = cat.task_protected(&env, &task_id);
+                if !protected.is_empty() {
+                    let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
+                    let decision = enforce_confirmation_policy(
+                        loaded.machine.confirm_mode,
+                        loaded.machine.confirm_mode_source.as_deref(),
+                        yes,
+                        is_tty_interactive(g_json),
+                        &subject,
+                        &protected,
+                        &format!(
+                            "If authorized, run `{prefix} run {task_id} {} --yes`.",
+                            selector_arg(&env)
+                        ),
+                    )?;
+                    if decision == ConfirmationDecision::PromptInteractive {
+                        prompt_cli_confirmation(
+                            &format!("Run task {task_id}?"),
+                            "Run task",
+                            &protected,
+                            &subject,
+                        )?;
+                    }
+                }
+            }
+
+            let resolved_dep = resolve_service_context(
+                &loaded.config,
+                &ctx.repo_root,
+                wt,
+                &env,
+                refresh_env,
+                true,
+            )
+            .await?;
+            let resolved_task = resolve_task_with_overrides(
+                &loaded.config,
+                &resolved_dep,
+                &task_id,
+                &env_overrides,
+            )?;
+
             if dry_run {
                 if should_emit_json(g_json) {
                     let confirm = if resolved_task.confirm { " --yes" } else { "" };
@@ -2496,32 +2576,6 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
                     );
                 }
                 return Ok(ExitCode::Ok);
-            }
-
-            if resolved_task.confirm && !picking {
-                let protected = runtree_core::composition::catalog(&loaded.config)
-                    .task_protected(&env, &task_id);
-                let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
-                let decision = enforce_confirmation_policy(
-                    loaded.machine.confirm_mode,
-                    loaded.machine.confirm_mode_source.as_deref(),
-                    yes,
-                    is_tty_interactive(g_json),
-                    &subject,
-                    &protected,
-                    &format!(
-                        "If authorized, run `{prefix} run {task_id} {} --yes`.",
-                        selector_arg(&env)
-                    ),
-                )?;
-                if decision == ConfirmationDecision::PromptInteractive {
-                    prompt_cli_confirmation(
-                        &format!("Run task {task_id}?"),
-                        "Run task",
-                        &protected,
-                        &subject,
-                    )?;
-                }
             }
 
             let res = execute_task(&resolved_task).await?;
@@ -2598,11 +2652,13 @@ async fn run_foreground_log_stream(
         return Ok(ExitCode::Ok);
     }
 
-    // Register SIGTERM handler BEFORE emitting any initial output so fast callers / CI tests
-    // sending SIGTERM as soon as a boot line appears always trigger graceful shutdown.
+    // Register SIGTERM and SIGINT handlers BEFORE emitting any initial output so fast callers /
+    // CI tests sending a signal as soon as a boot line appears always trigger graceful shutdown.
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     let mut sub = DaemonClient::connect_or_spawn().await?;
     let mut active_panes: std::collections::BTreeSet<String> = pane_ids.iter().cloned().collect();
@@ -2654,9 +2710,28 @@ async fn run_foreground_log_stream(
         });
     }
 
+    #[cfg(not(unix))]
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(not(unix))]
+    tokio::pin!(ctrl_c);
+
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            biased;
+            _ = async {
+                #[cfg(unix)]
+                {
+                    if let Some(ref mut s) = sigint {
+                        s.recv().await;
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (&mut ctrl_c).await;
+                }
+            } => {
                 if !quiet {
                     outln!("\n[runtree] Received SIGINT — stopping {} ({})...", wt.slug, env_name);
                 }

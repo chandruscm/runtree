@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
+use runtree_core::command::worktree_arg;
 use runtree_core::config::load_config;
 use runtree_daemon::client::DaemonClient;
 use runtree_daemon::live::resolve_service_context;
@@ -18,13 +19,17 @@ use runtree_daemon::probes::{
     build_interpreter_command, kill_process_group, terminate_child_process_group,
 };
 use runtree_protocol::{
-    DeploymentKey, ExitCode, LogQueryRequest, RepoContext, ResolvedService, ResolvedServiceLogs,
-    RunRecord, RuntreeError, RuntreeResult, SensitiveValues, ServiceScope, TrafficQueryRequest,
-    TrafficRecord, WorktreeInfo, parse_duration_ms,
+    ConfirmMode, DeploymentKey, ExitCode, LogQueryRequest, RepoContext, ResolvedService,
+    ResolvedServiceLogs, RunRecord, RuntreeError, RuntreeResult, SensitiveValues, ServiceScope,
+    TrafficQueryRequest, TrafficRecord, WorktreeInfo, parse_duration_ms,
 };
 
+use crate::lifecycle::{
+    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
+};
 use crate::logs::LogsCmdOptions;
 use crate::output::{self, should_emit_json};
+use crate::{is_tty_interactive, selector_arg};
 
 const DEFAULT_SINCE_SPEC: &str = "5m";
 const DEFAULT_SINCE_MS: u64 = 5 * 60 * 1_000;
@@ -408,6 +413,35 @@ pub(crate) async fn handle_remote_logs(
     };
 
     let loaded = load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), g_cfg)?;
+    let plan = runtree_core::composition::catalog(&loaded.config).resolve(selector)?;
+    if !plan.protected.is_empty()
+        && (active_run.is_none() || loaded.machine.confirm_mode != ConfirmMode::AllowYes)
+    {
+        let subject = format!("Remote logs for \"{service_id}\" in \"{selector}\"");
+        let decision = enforce_confirmation_policy(
+            loaded.machine.confirm_mode,
+            loaded.machine.confirm_mode_source.as_deref(),
+            opts.yes,
+            is_tty_interactive(opts.json_flag),
+            &subject,
+            &plan.protected,
+            &format!(
+                "If authorized, re-run with `runtree logs {service_id} {} {} --yes`.",
+                worktree_arg(&wt.path),
+                selector_arg(selector)
+            ),
+        )?;
+        if decision == ConfirmationDecision::PromptInteractive {
+            prompt_cli_confirmation(
+                &format!(
+                    "Run remote log hook for \"{service_id}\" in protected selection \"{selector}\"?"
+                ),
+                "Confirm logs",
+                &plan.protected,
+                &subject,
+            )?;
+        }
+    }
     let resolved =
         resolve_service_context(&loaded.config, &ctx.repo_root, wt, selector, false, true).await?;
 
@@ -624,7 +658,12 @@ async fn run_remote_pull(
     let mut out_buf = vec![0u8; 8192];
     let mut err_buf = vec![0u8; 8192];
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(logs_cfg.timeout_ms.max(1));
+    const MAX_PULL_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(
+            logs_cfg.timeout_ms.clamp(1, MAX_PULL_TIMEOUT_MS),
+        ))
+        .unwrap_or_else(tokio::time::Instant::now);
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut post_exit_deadline: Option<tokio::time::Instant> = None;
     let mut timed_out = false;

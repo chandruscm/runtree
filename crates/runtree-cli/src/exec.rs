@@ -95,6 +95,34 @@ pub(crate) async fn handle_exec_cmd(
         .map(str::to_string)
         .unwrap_or_else(|| get_default_env_name(&loaded.config));
 
+    if !dry_run {
+        let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+        if !plan.protected.is_empty() {
+            let subject = format!("Environment \"{env}\"");
+            let decision = enforce_confirmation_policy(
+                loaded.machine.confirm_mode,
+                loaded.machine.confirm_mode_source.as_deref(),
+                yes,
+                is_tty_interactive(g_json),
+                &subject,
+                &plan.protected,
+                &format!(
+                    "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
+                    worktree_arg(&wt.path),
+                    selector_arg(&env)
+                ),
+            )?;
+            if decision == ConfirmationDecision::PromptInteractive {
+                prompt_cli_confirmation(
+                    &format!("Execute command in protected environment \"{env}\"?"),
+                    "Confirm exec",
+                    &plan.protected,
+                    &subject,
+                )?;
+            }
+        }
+    }
+
     let resolved_dep = resolve_service_context(
         &loaded.config,
         &ctx.repo_root,
@@ -192,35 +220,6 @@ pub(crate) async fn handle_exec_cmd(
             );
         }
         return Ok(ExitCode::Ok.as_i32());
-    }
-
-    if resolved_exec.confirm {
-        let protected = runtree_core::composition::catalog(&loaded.config)
-            .resolve(&env)
-            .map(|p| p.protected)
-            .unwrap_or_default();
-        let subject = format!("Environment \"{env}\"");
-        let decision = enforce_confirmation_policy(
-            loaded.machine.confirm_mode,
-            loaded.machine.confirm_mode_source.as_deref(),
-            yes,
-            is_tty_interactive(g_json),
-            &subject,
-            &protected,
-            &format!(
-                "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
-                worktree_arg(&wt.path),
-                selector_arg(&env)
-            ),
-        )?;
-        if decision == ConfirmationDecision::PromptInteractive {
-            prompt_cli_confirmation(
-                &format!("Execute command in protected environment \"{env}\"?"),
-                "Confirm exec",
-                &protected,
-                &subject,
-            )?;
-        }
     }
 
     // Snapshot daemon cursor before spawning command when `--capture-logs` is requested.

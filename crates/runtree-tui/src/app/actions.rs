@@ -107,10 +107,14 @@ impl WorkspaceApp {
                         ExitCode::Conflict,
                     ));
                 }
-                if let RunAction::Task(ref id) = action
-                    && !cat.task_protected(&selection, id).is_empty()
-                {
-                    verify_live_confirm_mode(&format!("running task `{id}`")).await?;
+                match &action {
+                    RunAction::Task(id) if !cat.task_protected(&selection, id).is_empty() => {
+                        verify_live_confirm_mode(&format!("running task `{id}`")).await?;
+                    }
+                    RunAction::Split(id, _) if !plan.protected.is_empty() => {
+                        verify_live_confirm_mode(&format!("opening shell in `{id}`")).await?;
+                    }
+                    _ => {}
                 }
                 let configured = !matches!(action, RunAction::Split(..));
                 let resolved = resolve_service_context(

@@ -3185,3 +3185,151 @@ services:
         "external process on port {ext_port} must survive idle-timeout stop"
     );
 }
+
+#[test]
+fn confirm_mode_blocks_env_command_across_commands_and_shell_strips_env_exclude() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let marker = repo.join(".envcmd-ran");
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        format!(
+            r#"version: 1
+project: confirm-audit
+routing: {{ enabled: false }}
+tasks:
+  inspect:
+    command: "echo task-ran"
+services:
+  app:
+    environments:
+      local:
+        command: "sleep 30"
+        envExclude: [BLOCKED_HOST_VAR]
+        env:
+          ALLOWED_VAR: ok
+      prod:
+        confirm: true
+        url: "http://127.0.0.1:9"
+        envCommand: "touch '{}' && echo PROD_SECRET=top-secret-42"
+        secrets: [PROD_SECRET]
+        logs:
+          command: "echo remote-log-line"
+        verify:
+          ping:
+            command: "echo verify-ran"
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. `policy.confirmMode: deny-all` blocks exec, run, shell, env, env --reveal, verify, and
+    //    remote logs BEFORE executing `envCommand`.
+    write_machine_config(&home, "policy:\n  confirmMode: deny-all\n");
+
+    let run_cmd = |args: &[&str], expected_exit: i32| -> Value {
+        let out = Command::new(runtree_bin())
+            .current_dir(&repo)
+            .env_remove("RUNTREE_DAEMON_SOCKET")
+            .env_remove("RUNTREE_HOME")
+            .env("HOME", &home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected_exit), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    for args in [
+        vec!["exec", "--select", "app=prod", "--yes", "--", "echo", "hi"],
+        vec!["run", "inspect", "--select", "app=prod", "--yes"],
+        vec!["shell", "app", "--select", "app=prod", "--yes"],
+        vec!["env", "app", "--select", "app=prod", "--reveal", "--yes"],
+        vec!["env", "app", "--select", "app=prod", "--yes"],
+        vec!["verify", "--select", "app=prod", "--yes"],
+        vec!["logs", "app", "--select", "app=prod", "--yes"],
+    ] {
+        let denied = run_cmd(&args, 4);
+        assert_eq!(
+            denied["error"]["code"], "CONFIRMATION_DENIED",
+            "{args:?}: {denied}"
+        );
+        assert!(
+            !marker.exists(),
+            "envCommand executed despite deny-all for {args:?}"
+        );
+    }
+
+    // 2. Under default `allow-yes`, `env --reveal`, `verify`, `logs`, and `shell` still require
+    //    `--yes` in non-TTY BEFORE running `envCommand`, and succeed once `--yes` is supplied.
+    write_machine_config(&home, "policy:\n  confirmMode: allow-yes\n");
+    for args in [
+        vec!["env", "app", "--select", "app=prod", "--reveal"],
+        vec!["verify", "--select", "app=prod"],
+        vec!["logs", "app", "--select", "app=prod"],
+        vec!["shell", "app", "--select", "app=prod"],
+    ] {
+        let req = run_cmd(&args, 4);
+        assert_eq!(
+            req["error"]["code"], "CONFIRMATION_REQUIRED",
+            "{args:?}: {req}"
+        );
+        assert!(
+            !marker.exists(),
+            "envCommand executed before confirmation for {args:?}"
+        );
+    }
+
+    let revealed = run_cmd(
+        &["env", "app", "--select", "app=prod", "--reveal", "--yes"],
+        0,
+    );
+    assert_eq!(revealed["variables"]["PROD_SECRET"], "top-secret-42");
+    assert!(marker.exists(), "envCommand should run once confirmed");
+
+    // 3. `runtree shell` strips `envExclude` variables inherited from the caller's environment.
+    let probe_shell = tmp.path().join("probe-shell.sh");
+    fs::write(
+        &probe_shell,
+        "#!/bin/sh\nprintf 'BLOCKED=%s ALLOWED=%s\\n' \"${BLOCKED_HOST_VAR:-<unset>}\" \"${ALLOWED_VAR:-<unset>}\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&probe_shell, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new(runtree_bin())
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .env_remove("RUNTREE_HOME")
+        .env("HOME", &home)
+        .env("SHELL", &probe_shell)
+        .env("BLOCKED_HOST_VAR", "must-be-stripped")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "shell",
+            "app",
+            "--select",
+            "app=local",
+            "--configured",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("BLOCKED=<unset> ALLOWED=ok"),
+        "expected BLOCKED_HOST_VAR to be stripped from shell child env, got: {stdout}"
+    );
+}
