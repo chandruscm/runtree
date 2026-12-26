@@ -20,16 +20,14 @@ impl<'a> TemplateSpan<'a> {
     }
 }
 
-/// Scans `input` for `{{ ... }}` template tokens while respecting single- and double-quoted
-/// literals (with backslash escapes) inside each token, so quoted braces such as
-/// `{{ services.web?.origin ?? '{"mode":"local"}' }}` are scanned as a single expression.
+/// Returns the first `{{ ... }}` template span in `input` while respecting single- and
+/// double-quoted literals (with backslash escapes) inside the token, without allocating.
 ///
 /// If an expression opens a string quote and never closes it before a `}}`, falls back to the
 /// first `}}` so `parse_expr` still surfaces an `unterminated string literal` diagnostic.
-pub fn scan_templates(input: &str) -> Vec<TemplateSpan<'_>> {
+pub fn scan_first_template(input: &str) -> Option<TemplateSpan<'_>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut spans = Vec::new();
     let mut i = 0usize;
 
     while i + 1 < len {
@@ -72,19 +70,36 @@ pub fn scan_templates(input: &str) -> Vec<TemplateSpan<'_>> {
                 j += 1;
             }
 
-            let close_pos = closed_at.or(first_quoted_close);
-            if let Some(close) = close_pos {
-                spans.push(TemplateSpan {
-                    start,
-                    end: close + 2,
-                    inner: &input[start + 2..close],
-                });
-                i = close + 2;
-                continue;
-            }
-            break;
+            let close = closed_at.or(first_quoted_close)?;
+            return Some(TemplateSpan {
+                start,
+                end: close + 2,
+                inner: &input[start + 2..close],
+            });
         }
         i += 1;
+    }
+
+    None
+}
+
+/// Scans `input` for `{{ ... }}` template tokens while respecting single- and double-quoted
+/// literals (with backslash escapes) inside each token, so quoted braces such as
+/// `{{ services.web?.origin ?? '{"mode":"local"}' }}` are scanned as a single expression.
+///
+/// If an expression opens a string quote and never closes it before a `}}`, falls back to the
+/// first `}}` so `parse_expr` still surfaces an `unterminated string literal` diagnostic.
+pub fn scan_templates(input: &str) -> Vec<TemplateSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+
+    while let Some(span) = scan_first_template(&input[offset..]) {
+        spans.push(TemplateSpan {
+            start: offset + span.start,
+            end: offset + span.end,
+            inner: span.inner,
+        });
+        offset += span.end;
     }
 
     spans

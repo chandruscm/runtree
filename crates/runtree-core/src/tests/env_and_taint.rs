@@ -2105,3 +2105,82 @@ services:
         "err: {err:?}"
     );
 }
+
+#[test]
+fn standalone_shell_var_with_template_default_preserves_mixed_json_taint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = runtree_protocol::WorktreeInfo {
+        path: tmp.path().to_string_lossy().into_owned(),
+        head: "abc".into(),
+        branch: Some("main".into()),
+        slug: "main".into(),
+        is_main: true,
+        is_detached: false,
+        is_locked: false,
+        is_prunable: false,
+        origin: runtree_protocol::AgentOrigin::Main,
+    };
+    let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+        r#"
+version: 1
+project: mixed-shell-default
+services:
+  api:
+    environments:
+      local:
+        url: "https://api.example.test"
+        secrets: [RAW_SECRET]
+        env:
+          RAW_SECRET: "canary-secret-999"
+        exports:
+          mixed:
+            publicUrl: "https://public-sibling.example.test"
+            secret: "{{ env.RAW_SECRET }}"
+  consumer:
+    environments:
+      local:
+        command: "./consume"
+        env:
+          MIXED_CFG: "{{ services.api.exports.mixed }}"
+          Z_COPY_CFG: "${MIXED_CFG:-{{ services.api.url }}}"
+"#,
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    let resolved = resolver::resolve_inputs(
+        &cfg,
+        &wt,
+        "api=local,consumer=local",
+        &wt.path,
+        &resolver::ResolveOptions::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let consumer = resolved
+        .services
+        .iter()
+        .find(|s| s.id == "consumer")
+        .unwrap();
+    assert!(
+        consumer.env["Z_COPY_CFG"].contains("https://public-sibling.example.test"),
+        "expected Z_COPY_CFG to inherit MIXED_CFG: {}",
+        consumer.env["Z_COPY_CFG"]
+    );
+    assert!(
+        consumer.tainted_env_keys.contains("Z_COPY_CFG"),
+        "Z_COPY_CFG must remain tainted"
+    );
+    // Mixed-JSON taint must NOT poison the entire JSON value or its public sibling globally.
+    assert_eq!(
+        resolved
+            .sensitive
+            .redact("https://public-sibling.example.test"),
+        "https://public-sibling.example.test"
+    );
+    // Secret leaf MUST still be redacted.
+    assert_eq!(
+        resolved.sensitive.redact("canary-secret-999"),
+        runtree_protocol::REDACTED
+    );
+}

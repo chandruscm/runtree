@@ -1448,4 +1448,20 @@ mod tests {
         }
         drop(node);
     }
+
+    #[test]
+    fn scan_first_template_matches_scan_templates_across_quoted_and_multiple_tokens() {
+        let input = r#"a={{ services.web?.origin ?? '{"k":"}}"}' }}&b={{ services.api.url }}"#;
+        let all = template::scan_templates(input);
+        assert_eq!(all.len(), 2);
+
+        let first = template::scan_first_template(input).expect("first span");
+        assert_eq!(first, all[0]);
+
+        let second_rel = template::scan_first_template(&input[first.end..]).expect("second span");
+        assert_eq!(first.end + second_rel.start, all[1].start);
+        assert_eq!(first.end + second_rel.end, all[1].end);
+        assert_eq!(second_rel.inner, all[1].inner);
+        assert!(template::scan_first_template(&input[all[1].end..]).is_none());
+    }
 }

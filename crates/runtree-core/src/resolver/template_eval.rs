@@ -1,7 +1,5 @@
-use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use runtree_protocol::{
     ExitCode, ResolvedRouteSpec, RouteMode, RuntreeError, RuntreeResult, WorktreeInfo,
@@ -10,10 +8,6 @@ use runtree_protocol::{
 use super::routing::{http_origin_to_ws, port_preview};
 use super::trace::EnvironmentTrace;
 use super::with_resolution_context;
-
-static SHELL_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:[-?])([^}]*))?\}").expect("valid shell var regex")
-});
 
 /// Properties available to templates from a selected service environment.
 #[derive(Debug, Clone)]
@@ -740,13 +734,12 @@ pub(super) fn interpolate_env_value(
             });
         }
     }
-    let standalone_shell_jt = SHELL_VAR_RE
-        .captures(input.trim())
-        .filter(|caps| caps.get(0).is_some_and(|m| m.as_str() == input.trim()))
-        .and_then(|caps| {
-            let var = &caps[1];
+    let trimmed_input = input.trim();
+    let standalone_shell_jt = parse_shell_var_span(trimmed_input)
+        .filter(|span| span.len == trimmed_input.len())
+        .and_then(|span| {
             ctx.env_json_taints
-                .and_then(|jt| jt.get(var))
+                .and_then(|jt| jt.get(span.var))
                 .filter(|t| is_mixed_structured_taint(t))
                 .cloned()
         });
@@ -816,9 +809,7 @@ fn parse_shell_var_span(input: &str) -> Option<ShellVarSpan<'_>> {
             if bytes[j] == b'{'
                 && j + 1 < bytes.len()
                 && bytes[j + 1] == b'{'
-                && let Some(span) = crate::template::scan_templates(&input[j..])
-                    .into_iter()
-                    .next()
+                && let Some(span) = crate::template::scan_first_template(&input[j..])
                 && span.start == 0
             {
                 j += span.end;
@@ -873,9 +864,7 @@ fn interpolate_string_inner(
             && bytes[i] == b'{'
             && i + 1 < len
             && bytes[i + 1] == b'{'
-            && let Some(span) = crate::template::scan_templates(&input[i..])
-                .into_iter()
-                .next()
+            && let Some(span) = crate::template::scan_first_template(&input[i..])
             && span.start == 0
         {
             let inner = span.inner.trim();
