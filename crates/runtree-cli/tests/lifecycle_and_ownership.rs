@@ -3250,6 +3250,17 @@ services:
     };
 
     for args in [
+        vec!["start", "app=prod", "--dry-run"],
+        vec![
+            "exec",
+            "--dry-run",
+            "--select",
+            "app=prod",
+            "--",
+            "echo",
+            "hi",
+        ],
+        vec!["run", "inspect", "--dry-run", "--select", "app=prod"],
         vec!["exec", "--select", "app=prod", "--yes", "--", "echo", "hi"],
         vec!["run", "inspect", "--select", "app=prod", "--yes"],
         vec!["shell", "app", "--select", "app=prod", "--yes"],
@@ -3271,8 +3282,55 @@ services:
         );
     }
 
+    // 1b. Invalid arguments or unknown targets fail fast before confirmation gating (and without
+    //     executing `envCommand`), preserving exit codes 2/3 even under `deny-all`.
+    for (args, expected_exit, expected_code) in [
+        (
+            vec!["run", "ghost", "--select", "app=prod"],
+            3,
+            "TASK_NOT_FOUND",
+        ),
+        (
+            vec!["shell", "ghost", "--select", "app=prod"],
+            3,
+            "SERVICE_NOT_FOUND",
+        ),
+        (
+            vec!["env", "ghost", "--select", "app=prod", "--reveal"],
+            3,
+            "SERVICE_NOT_FOUND",
+        ),
+        (
+            vec![
+                "env", "app", "--select", "app=prod", "--format", "bad", "--reveal",
+            ],
+            2,
+            "INVALID_ARGS",
+        ),
+        (
+            vec![
+                "exec", "-s", "ghost", "--select", "app=prod", "--", "echo", "hi",
+            ],
+            3,
+            "SERVICE_NOT_FOUND",
+        ),
+        (
+            vec!["exec", "--select", "app=prod", "--"],
+            2,
+            "INVALID_ARGS",
+        ),
+    ] {
+        let err = run_cmd(&args, expected_exit);
+        assert_eq!(err["error"]["code"], expected_code, "{args:?}: {err}");
+        assert!(
+            !marker.exists(),
+            "envCommand executed on invalid target {args:?}"
+        );
+    }
+
     // 2. Under default `allow-yes`, `env --reveal`, `verify`, `logs`, and `shell` still require
-    //    `--yes` in non-TTY BEFORE running `envCommand`, and succeed once `--yes` is supplied.
+    //    `--yes` in non-TTY BEFORE running `envCommand`, while `--dry-run` remains exempt without
+    //    `--yes`, and live actions succeed once `--yes` is supplied.
     write_machine_config(&home, "policy:\n  confirmMode: allow-yes\n");
     for args in [
         vec!["env", "app", "--select", "app=prod", "--reveal"],
@@ -3290,6 +3348,10 @@ services:
             "envCommand executed before confirmation for {args:?}"
         );
     }
+
+    let dry_ok = run_cmd(&["start", "app=prod", "--dry-run"], 0);
+    assert_eq!(dry_ok["ok"], true);
+    let _ = fs::remove_file(&marker);
 
     let revealed = run_cmd(
         &["env", "app", "--select", "app=prod", "--reveal", "--yes"],

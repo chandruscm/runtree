@@ -164,6 +164,39 @@ pub(crate) fn prompt_cli_confirmation(
     Ok(())
 }
 
+pub(crate) struct ConfirmationPrompt<'a> {
+    pub(crate) confirm_mode: ConfirmMode,
+    pub(crate) source: Option<&'a str>,
+    pub(crate) yes: bool,
+    pub(crate) interactive_tty: bool,
+    pub(crate) subject: &'a str,
+    pub(crate) protected: &'a [String],
+    pub(crate) hint_cmd: &'a str,
+    pub(crate) question: &'a str,
+    pub(crate) summary: &'a str,
+}
+
+pub(crate) fn enforce_or_prompt_confirmation(prompt: &ConfirmationPrompt<'_>) -> RuntreeResult<()> {
+    let decision = enforce_confirmation_policy(
+        prompt.confirm_mode,
+        prompt.source,
+        prompt.yes,
+        prompt.interactive_tty,
+        prompt.subject,
+        prompt.protected,
+        prompt.hint_cmd,
+    )?;
+    if decision == ConfirmationDecision::PromptInteractive {
+        prompt_cli_confirmation(
+            prompt.question,
+            prompt.summary,
+            prompt.protected,
+            prompt.subject,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_prepare_cmd(
     run: RunContext<'_>,
     cmd: Commands,
@@ -254,8 +287,8 @@ pub(crate) async fn handle_prepare_cmd(
                 })?;
                 if decision == ConfirmationDecision::PromptInteractive {
                     prompt_cli_confirmation(
-                        "Prepare all environments including protected targets?",
-                        "Confirm preparation",
+                        "Prepare all environments, including targets that require confirmation?",
+                        "Prepare environments",
                         &targets,
                         "Preparation (--all)",
                     )?;
@@ -270,25 +303,21 @@ pub(crate) async fn handle_prepare_cmd(
         if !dry_run && !plan.protected.is_empty() {
             let selection = plan.key().replace(',', " ");
             let subject = format!("Selection \"{}\"", plan.key());
-            let decision = enforce_confirmation_policy(
-                loaded.machine.confirm_mode,
-                loaded.machine.confirm_mode_source.as_deref(),
+            let hint = format!(
+                "Review with `{prefix} prepare {selection} --dry-run`, or if authorized run `{prefix} prepare {selection} --yes`."
+            );
+            let question = format!("Prepare selection \"{}\"?", plan.key());
+            enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                confirm_mode: loaded.machine.confirm_mode,
+                source: loaded.machine.confirm_mode_source.as_deref(),
                 yes,
-                is_tty_interactive(g_json),
-                &subject,
-                &plan.protected,
-                &format!(
-                    "Review with `{prefix} prepare {selection} --dry-run`, or if authorized run `{prefix} prepare {selection} --yes`."
-                ),
-            )?;
-            if decision == ConfirmationDecision::PromptInteractive {
-                prompt_cli_confirmation(
-                    &format!("Prepare protected selection \"{}\"?", plan.key()),
-                    "Confirm preparation",
-                    &plan.protected,
-                    &subject,
-                )?;
-            }
+                interactive_tty: is_tty_interactive(g_json),
+                subject: &subject,
+                protected: &plan.protected,
+                hint_cmd: &hint,
+                question: &question,
+                summary: "Prepare selection",
+            })?;
         }
         let ids: Vec<String> = plan
             .preparation(&loaded.config)
@@ -711,9 +740,11 @@ pub(crate) async fn handle_start_cmd(
             let env = plan.key();
 
             let selection = env.replace(',', " ");
-            // Confirm before setup can change files.
+            // Confirm before setup or envCommand evaluation can run.
             let env_requires_confirm = !plan.protected.is_empty();
-            if !dry_run && env_requires_confirm {
+            if env_requires_confirm
+                && (!dry_run || loaded.machine.confirm_mode == ConfirmMode::DenyAll)
+            {
                 let subject = format!("Selection \"{env}\"");
                 let decision = enforce_confirmation_policy(
                     loaded.machine.confirm_mode,
@@ -726,8 +757,8 @@ pub(crate) async fn handle_start_cmd(
                 )?;
                 if decision == ConfirmationDecision::PromptInteractive && !confirmed_in_composer {
                     prompt_cli_confirmation(
-                        &format!("Start protected selection \"{env}\"?"),
-                        "Confirm selection",
+                        &format!("Start selection \"{env}\"?"),
+                        "Start selection",
                         &plan.protected,
                         &subject,
                     )?;
@@ -2088,6 +2119,7 @@ pub(crate) async fn handle_verify_cmd(
     run: RunContext<'_>,
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
+    let commands = run.commands();
     let RunContext {
         ctx,
         wt,
@@ -2131,27 +2163,23 @@ pub(crate) async fn handle_verify_cmd(
                 };
                 if !has_active_run {
                     let subject = format!("Environment \"{env}\"");
-                    let decision = enforce_confirmation_policy(
-                        loaded.machine.confirm_mode,
-                        loaded.machine.confirm_mode_source.as_deref(),
+                    let hint = format!(
+                        "If authorized, re-run with `{} verify {} --yes`.",
+                        commands.for_worktree(wt_path),
+                        selector_arg(&env)
+                    );
+                    let question = format!("Run verification checks for \"{env}\"?");
+                    enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                        confirm_mode: loaded.machine.confirm_mode,
+                        source: loaded.machine.confirm_mode_source.as_deref(),
                         yes,
-                        is_tty_interactive(g_json),
-                        &subject,
-                        &plan.protected,
-                        &format!(
-                            "If authorized, re-run with `runtree verify {} {} --yes`.",
-                            worktree_arg(&wt.path),
-                            selector_arg(&env)
-                        ),
-                    )?;
-                    if decision == ConfirmationDecision::PromptInteractive {
-                        prompt_cli_confirmation(
-                            &format!("Run verification checks in protected environment \"{env}\"?"),
-                            "Confirm verify",
-                            &plan.protected,
-                            &subject,
-                        )?;
-                    }
+                        interactive_tty: is_tty_interactive(g_json),
+                        subject: &subject,
+                        protected: &plan.protected,
+                        hint_cmd: &hint,
+                        question: &question,
+                        summary: "Run checks",
+                    })?;
                 }
             }
             let verify_ctx =
@@ -2455,7 +2483,7 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
                     }
                 };
 
-                if picking && !dry_run {
+                if picking && (!dry_run || loaded.machine.confirm_mode == ConfirmMode::DenyAll) {
                     let protected = cat.task_protected(&env, &task_id);
                     if !protected.is_empty() {
                         let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
@@ -2503,31 +2531,41 @@ pub(crate) async fn handle_run_cmd(run: RunContext<'_>, cmd: Commands) -> Runtre
             };
             flow.finish().map_err(prompt_error)?;
 
+            if !loaded.config.tasks.contains_key(&task_id) {
+                let available: Vec<String> = loaded.config.tasks.keys().cloned().collect();
+                return Err(RuntreeError::new(
+                    "TASK_NOT_FOUND",
+                    format!("Task \"{task_id}\" not found in config"),
+                    ExitCode::NotFound,
+                )
+                .with_hint(if available.is_empty() {
+                    "No tasks are defined under `tasks:` in the active configuration.".to_string()
+                } else {
+                    format!("Available tasks: {}", available.join(", "))
+                }));
+            }
+
             let prefix = commands.for_worktree(wt_path);
-            if !dry_run && !picking {
+            if !picking && (!dry_run || loaded.machine.confirm_mode == ConfirmMode::DenyAll) {
                 let protected = cat.task_protected(&env, &task_id);
                 if !protected.is_empty() {
                     let subject = format!("Task \"{task_id}\" in environment \"{env}\"");
-                    let decision = enforce_confirmation_policy(
-                        loaded.machine.confirm_mode,
-                        loaded.machine.confirm_mode_source.as_deref(),
+                    let hint = format!(
+                        "If authorized, run `{prefix} run {task_id} {} --yes`.",
+                        selector_arg(&env)
+                    );
+                    let question = format!("Run task {task_id}?");
+                    enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                        confirm_mode: loaded.machine.confirm_mode,
+                        source: loaded.machine.confirm_mode_source.as_deref(),
                         yes,
-                        is_tty_interactive(g_json),
-                        &subject,
-                        &protected,
-                        &format!(
-                            "If authorized, run `{prefix} run {task_id} {} --yes`.",
-                            selector_arg(&env)
-                        ),
-                    )?;
-                    if decision == ConfirmationDecision::PromptInteractive {
-                        prompt_cli_confirmation(
-                            &format!("Run task {task_id}?"),
-                            "Run task",
-                            &protected,
-                            &subject,
-                        )?;
-                    }
+                        interactive_tty: is_tty_interactive(g_json),
+                        subject: &subject,
+                        protected: &protected,
+                        hint_cmd: &hint,
+                        question: &question,
+                        summary: "Run task",
+                    })?;
                 }
             }
 

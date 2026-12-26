@@ -24,9 +24,7 @@ use runtree_protocol::{
     TrafficQueryRequest, TrafficRecord, WorktreeInfo, parse_duration_ms,
 };
 
-use crate::lifecycle::{
-    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
-};
+use crate::lifecycle::{ConfirmationPrompt, enforce_or_prompt_confirmation};
 use crate::logs::LogsCmdOptions;
 use crate::output::{self, should_emit_json};
 use crate::{is_tty_interactive, selector_arg};
@@ -414,33 +412,37 @@ pub(crate) async fn handle_remote_logs(
 
     let loaded = load_config(Path::new(&wt.path), Path::new(&ctx.repo_root), g_cfg)?;
     let plan = runtree_core::composition::catalog(&loaded.config).resolve(selector)?;
+    if !plan.selections.contains_key(service_id) {
+        return Err(RuntreeError::new(
+            "SERVICE_NOT_FOUND",
+            format!("Service \"{service_id}\" is not part of this selection"),
+            ExitCode::NotFound,
+        )
+        .with_hint(
+            "Run `runtree logs --summary` or check `--select` to view the services in this selection.",
+        ));
+    }
     if !plan.protected.is_empty()
         && (active_run.is_none() || loaded.machine.confirm_mode != ConfirmMode::AllowYes)
     {
         let subject = format!("Remote logs for \"{service_id}\" in \"{selector}\"");
-        let decision = enforce_confirmation_policy(
-            loaded.machine.confirm_mode,
-            loaded.machine.confirm_mode_source.as_deref(),
-            opts.yes,
-            is_tty_interactive(opts.json_flag),
-            &subject,
-            &plan.protected,
-            &format!(
-                "If authorized, re-run with `runtree logs {service_id} {} {} --yes`.",
-                worktree_arg(&wt.path),
-                selector_arg(selector)
-            ),
-        )?;
-        if decision == ConfirmationDecision::PromptInteractive {
-            prompt_cli_confirmation(
-                &format!(
-                    "Run remote log hook for \"{service_id}\" in protected selection \"{selector}\"?"
-                ),
-                "Confirm logs",
-                &plan.protected,
-                &subject,
-            )?;
-        }
+        let hint = format!(
+            "If authorized, re-run with `runtree logs {service_id} {} {} --yes`.",
+            worktree_arg(&wt.path),
+            selector_arg(selector)
+        );
+        let question = format!("Fetch logs for \"{service_id}\" in \"{selector}\"?");
+        enforce_or_prompt_confirmation(&ConfirmationPrompt {
+            confirm_mode: loaded.machine.confirm_mode,
+            source: loaded.machine.confirm_mode_source.as_deref(),
+            yes: opts.yes,
+            interactive_tty: is_tty_interactive(opts.json_flag),
+            subject: &subject,
+            protected: &plan.protected,
+            hint_cmd: &hint,
+            question: &question,
+            summary: "Fetch logs",
+        })?;
     }
     let resolved =
         resolve_service_context(&loaded.config, &ctx.repo_root, wt, selector, false, true).await?;
