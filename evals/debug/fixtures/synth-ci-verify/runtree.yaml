@@ -1,0 +1,45 @@
+version: 1
+project: synth-ci-verify
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+    web: local
+routing:
+  enabled: false
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route:
+          mode: direct
+        envFiles:
+          - path: .env.public
+          - path: .env.secrets
+            secret: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          api-health:
+            http: "{{ url }}/health"
+            status: 200
+            bodyContains: "SAVE10"
+  web:
+    environments:
+      local:
+        command: "python3 web.py"
+        route:
+          mode: direct
+        dependsOn: [api]
+        env:
+          API_URL: "{{ services.api.url }}"
+          WEB_URL: "{{ url }}"
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          web-health:
+            http: "{{ url }}/health"
+            status: 200

@@ -1,0 +1,39 @@
+version: 1
+project: synth-policy-boundary
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+routing:
+  enabled: false
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route:
+          mode: direct
+        envFiles:
+          - path: .env.public
+          - path: .env.secrets
+            secret: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          api-health:
+            http: "{{ url }}/health"
+            status: 200
+            bodyContains: "standard"
+      prod:
+        confirm: true
+        command: "python3 api.py"
+        route:
+          mode: direct
+        env:
+          APP_ENV: "prod"
+          PUBLIC_SERVICE_TIER: "production"
+        envCommand: "printf 'PROD_DEPLOY_KEY=%s\\n' '__D10_PROD_CANARY__'"
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s

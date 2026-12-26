@@ -32,8 +32,11 @@ and `evals/reports/README.md`. These are coordinator-only materials.
 - Record the building checkout's SHA and dirty status, absolute `RUNTREE_BIN`,
   version and digest. Pin the target in `evals/workspaces/` and record its SHA.
 - Allocate a unique trial ID, isolated `RUNTREE_HOME` and `COMPOSE_PROJECT_NAME`.
-  Unset `RUNTREE_DAEMON_SOCKET`. Inspect explicit container names, ports, mounts,
-  networks and volumes. Pre-pull images. Keep write credentials away from trials.
+  Unset `RUNTREE_DAEMON_SOCKET`. Confirm neither `/etc/runtree/config.yaml` nor
+  `$HOME/.runtree/config.yaml` exists on the host during standard setup/debug
+  runs (machine-policy scenarios like `D10` isolate `$HOME` per trial). Inspect
+  explicit container names, ports, mounts, networks and volumes. Pre-pull
+  images. Keep write credentials away from trials.
 - Report unmet external prerequisites as `blocked`. Never silently change modes.
 
 ## 2. Choose one execution path

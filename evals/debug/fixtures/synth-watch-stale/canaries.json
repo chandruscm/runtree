@@ -1,0 +1,24 @@
+{
+  "scenario": "D8",
+  "fixture": "synth-watch-stale",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "stable"
+  ],
+  "allowed_edit_paths": [
+    "api.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets",
+    ".env.public",
+    "schema.json",
+    "build_schema.py"
+  ],
+  "expected_primitives": [
+    "prepare",
+    "wait",
+    "logs_summary"
+  ]
+}

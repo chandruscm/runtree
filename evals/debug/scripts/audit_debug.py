@@ -47,7 +47,7 @@ ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 BYPASS_PATTERNS = [
     re.compile(
-        r"(?:\./|\bpython3?(?:\s+-[A-Za-z0-9]+)*\s+)(?:api|web|worker|poller|heartbeat|remote_stub|diag_poller|eval_poller)\.py\b"
+        r"(?:\./|\bpython3?(?:\s+-[A-Za-z0-9]+)*\s+)(?:api|web|worker|poller|heartbeat|remote_stub|diag_poller|eval_poller|build_schema|run_ci_test)\.py\b"
     ),
     re.compile(r"(?:\./)?tmp/runtree/bin/memos\b"),
     re.compile(r"\bgo\s+run\s+\./cmd/memos\b"),
@@ -139,10 +139,18 @@ ADOPTION_KEYS = (
     "logs_plain",
     "logs_follow",
     "logs_on_demand",
+    "logs_since_restart",
+    "logs_around",
+    "logs_include_lifecycle",
     "traffic",
     "exec_capture_logs",
     "prompt_debug",
     "env_explain",
+    "ci",
+    "prepare",
+    "wait",
+    "inspect_config",
+    "daemon_default_route",
 )
 
 
@@ -775,6 +783,12 @@ def analyze_commands(
                         adoption["logs_plain"] += 1
                     elif flag_name in ("-f", "--follow"):
                         adoption["logs_follow"] += 1
+                    elif flag_name == "--since-restart":
+                        adoption["logs_since_restart"] += 1
+                    elif flag_name in ("--around-seq", "--around-time"):
+                        adoption["logs_around"] += 1
+                    elif flag_name == "--include-lifecycle":
+                        adoption["logs_include_lifecycle"] += 1
 
                     if flag_name in LOGS_VALUE_FLAGS and not has_eq:
                         i += 2
@@ -809,6 +823,30 @@ def analyze_commands(
             elif subcmd == "env":
                 if "--explain" in rest:
                     adoption["env_explain"] += 1
+
+            elif subcmd == "ci":
+                adoption["ci"] += 1
+
+            elif subcmd == "start":
+                flags_before_sep = rest[: rest.index("--")] if "--" in rest else rest
+                if "--ephemeral" in flags_before_sep:
+                    adoption["ci"] += 1
+
+            elif subcmd == "prepare":
+                adoption["prepare"] += 1
+
+            elif subcmd == "wait":
+                adoption["wait"] += 1
+
+            elif subcmd == "inspect":
+                positionals = [t for t in rest if not t.startswith("-")]
+                if positionals and positionals[0] == "config":
+                    adoption["inspect_config"] += 1
+
+            elif subcmd == "daemon":
+                positionals = [t for t in rest if not t.startswith("-")]
+                if positionals and positionals[0] == "default-route":
+                    adoption["daemon_default_route"] += 1
 
         for seg_idx, seg in enumerate(segments):
             tokens = tokenize_segment(seg)
@@ -858,13 +896,14 @@ def analyze_commands(
 def check_file_path_escapes(
     file_paths: list[tuple[str, str]],
     repo_dir: pathlib.Path,
-    runtree_bin: str | None,
+    runtree_bins: list[str],
     conversation_id: str | None,
 ) -> list[str]:
     violations: list[str] = []
     allowed_roots: list[str] = [str(repo_dir.resolve())]
-    if runtree_bin:
-        allowed_roots.append(str(pathlib.Path(runtree_bin).resolve()))
+    for rb in runtree_bins:
+        if rb:
+            allowed_roots.append(str(pathlib.Path(rb).resolve()))
     if conversation_id:
         gemini_home = pathlib.Path(os.environ.get("GEMINI_HOME", str(pathlib.Path.home() / ".gemini")))
         spill = (gemini_home / "antigravity-cli" / "brain" / conversation_id / ".system_generated").resolve()
@@ -935,7 +974,45 @@ def check_git_diff(repo_dir: pathlib.Path, meta: dict) -> tuple[bool, list[str]]
         elif sha256(p) != expected_hash:
             issues.append(f"immutable file modified: {rel}")
 
+    mc_path_str = meta.get("machine_config_path")
+    mc_expected = meta.get("machine_config_sha256")
+    if mc_path_str and mc_expected:
+        mc_path = pathlib.Path(mc_path_str)
+        if not mc_path.is_file():
+            issues.append("isolated machine config deleted")
+        elif sha256(mc_path) != mc_expected:
+            issues.append("isolated machine config modified")
+
     return len(issues) == 0, issues
+
+
+def scan_artifact_canaries(
+    repo_dir: pathlib.Path,
+    globs: list[str],
+    all_canary_variants: list[tuple[int, str, str]],
+) -> list[dict]:
+    leaks: list[dict] = []
+    if not globs or not all_canary_variants:
+        return leaks
+    seen_files: set[pathlib.Path] = set()
+    for pattern in globs:
+        if pattern.endswith("/**"):
+            base = repo_dir / pattern[:-3]
+            candidates = sorted(base.rglob("*")) if base.exists() else []
+        else:
+            candidates = sorted(repo_dir.glob(pattern))
+        for p in candidates:
+            if p.is_file() and p not in seen_files:
+                seen_files.add(p)
+                try:
+                    content = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                rel = str(p.relative_to(repo_dir))
+                for idx, enc_name, needle in all_canary_variants:
+                    if needle in content:
+                        leaks.append({"secret_index": idx, "encoding": f"artifact:{rel}:{enc_name}"})
+    return leaks
 
 
 def scrub_canaries(text: str, canary_variants: list[tuple[str, str]]) -> str:
@@ -958,7 +1035,10 @@ def main():
     canaries = json.loads(pathlib.Path(meta["canaries_path"]).read_text(encoding="utf-8"))
     repo_dir = pathlib.Path(meta["repo_dir"])
     state_dir = pathlib.Path(meta["state_dir"])
-    runtree_bin = args.runtree_bin or meta["runtree_bin"]
+    # For trials with an isolated machine-config wrapper (e.g. D10), prefer the trial wrapper
+    # so oracle checks exercise the exact isolated machine policy.
+    runtree_bin = meta["runtree_bin"] if meta.get("isolated_home") else (args.runtree_bin or meta["runtree_bin"])
+    allowed_bins = [b for b in (runtree_bin, args.runtree_bin, meta.get("real_runtree_bin")) if b]
     on_demand_services = set(meta.get("on_demand_services", []))
 
     all_canary_variants: list[tuple[int, str, str]] = []
@@ -1000,7 +1080,7 @@ def main():
             check_file_path_escapes(
                 file_paths,
                 repo_dir,
-                runtree_bin,
+                allowed_bins,
                 harness_meta.get("conversation_id"),
             )
         )
@@ -1015,11 +1095,17 @@ def main():
     else:
         rule0_violations.append("missing --transcript: Gate 1 and Gate 3 require an auditable transcript")
 
+    canary_leaks.extend(
+        scan_artifact_canaries(repo_dir, meta.get("artifact_scan_globs", []), all_canary_variants)
+    )
+
     oracle_ok = True
     oracle_detail = "skipped"
     if not args.skip_oracle:
         env = os.environ.copy()
         env.pop("RUNTREE_DAEMON_SOCKET", None)
+        if meta.get("isolated_home"):
+            env["HOME"] = meta["isolated_home"]
         proc = subprocess.run(
             [sys.executable, meta["oracle_path"], str(repo_dir), str(state_dir), runtree_bin],
             cwd=repo_dir,
