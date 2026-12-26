@@ -19,7 +19,7 @@ runtree_commit: "4256e917cce4ea0ba4825e046414f85259039c70"
 runtree_dirty: false
 binary_sha256: "faae910abcdcc1b62faae109afccf606d5459d0f055020334a87294be73f9225"
 config_sha256: "64619da836dcd0021e0f3c5752fbb5a020f7f7fcb2503917e8ece66f71366c8a"
-replayable: false
+replayable: true
 preset: "broker"
 selections: {"broker": "local"}
 

@@ -19,7 +19,7 @@ runtree_commit: "4256e917cce4ea0ba4825e046414f85259039c70"
 runtree_dirty: false
 binary_sha256: "faae910abcdcc1b62faae109afccf606d5459d0f055020334a87294be73f9225"
 config_sha256: "0c40c5ec673f2033e1db4356e412a9f5cca251146ddda58bca717f75015107fa"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"frontend": "local", "kafbat-ui": "docker", "kafka": "local"}
 

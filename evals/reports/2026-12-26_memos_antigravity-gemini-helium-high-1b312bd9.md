@@ -19,7 +19,7 @@ runtree_commit: "4256e917cce4ea0ba4825e046414f85259039c70"
 runtree_dirty: false
 binary_sha256: "faae910abcdcc1b62faae109afccf606d5459d0f055020334a87294be73f9225"
 config_sha256: "1ff4bf3e3abc98c627b26e8d436d049f2247f177a1fdab74b78ca1e6d91e0928"
-replayable: false
+replayable: true
 preset: "lite"
 selections: {"db": "sqlite", "server": "local", "web": "dev"}
 

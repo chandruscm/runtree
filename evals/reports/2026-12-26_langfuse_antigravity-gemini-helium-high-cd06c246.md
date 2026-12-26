@@ -19,7 +19,7 @@ runtree_commit: "4256e917cce4ea0ba4825e046414f85259039c70"
 runtree_dirty: false
 binary_sha256: "faae910abcdcc1b62faae109afccf606d5459d0f055020334a87294be73f9225"
 config_sha256: "171515bffe7ccdb63ebc762d0aa9475603c783922fa1d60233cca267eefe1e06"
-replayable: false
+replayable: true
 preset: "dev"
 selections: {"clickhouse": "local", "minio": "local", "postgres": "local", "redis": "local", "web": "local", "worker": "local"}
 

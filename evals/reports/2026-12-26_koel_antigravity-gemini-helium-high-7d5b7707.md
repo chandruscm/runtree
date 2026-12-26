@@ -19,7 +19,7 @@ runtree_commit: "4256e917cce4ea0ba4825e046414f85259039c70"
 runtree_dirty: false
 binary_sha256: "faae910abcdcc1b62faae109afccf606d5459d0f055020334a87294be73f9225"
 config_sha256: "9e75ac9d02a66820ea2651fa0eb46d8861379839032869e149996355f4507d07"
-replayable: false
+replayable: true
 preset: "local"
 selections: {"app": "local", "db": "sqlite", "vite": "local"}
 
