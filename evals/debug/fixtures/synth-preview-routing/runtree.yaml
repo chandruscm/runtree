@@ -1,0 +1,31 @@
+version: 1
+project: synth-preview-routing
+defaultPreset: dev
+presets:
+  dev:
+    web: local
+routing:
+  enabled: true
+  https: false
+  port: __PROXY_PORT__
+  publicDomain: "preview.example.test"
+  shareCookies: true
+services:
+  web:
+    environments:
+      local:
+        command: "python3 web.py"
+        route:
+          name: web
+        envFiles:
+          - path: .env.public
+          - path: .env.secrets
+            secret: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          web-health:
+            http: "{{ url }}/health"
+            status: 200
+            bodyContains: "acme-preview"

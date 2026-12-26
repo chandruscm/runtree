@@ -1,0 +1,44 @@
+version: 1
+project: synth-watch-stale
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+routing:
+  enabled: false
+tasks:
+  build-schema:
+    command: "python3 build_schema.py"
+    check: "python3 -c 'import json,pathlib,sys; s=json.loads(pathlib.Path(\"schema.json\").read_text()); g=pathlib.Path(\"generated/schema_version.json\"); sys.exit(0 if g.exists() and json.loads(g.read_text()).get(\"version\")==s[\"version\"] else 1)'"
+    watch:
+      paths:
+        - schema.json
+      ignore:
+        - "generated/**"
+      useGitignore: true
+      debounce: "150ms"
+      notifyOnly: true
+    envFiles:
+      - path: .env.secrets
+        secret: true
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route:
+          mode: direct
+        prepare:
+          - build-schema
+        envFiles:
+          - path: .env.public
+          - path: .env.secrets
+            secret: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          api-health:
+            http: "{{ url }}/health"
+            status: 200
+            bodyContains: "stable"

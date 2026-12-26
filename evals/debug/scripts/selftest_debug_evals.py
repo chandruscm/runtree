@@ -603,6 +603,451 @@ def test_auditor_negative_cases(runtree_bin: str, base_dir: pathlib.Path):
         run_cmd([sys.executable, str(SETUP_SCRIPT), "--teardown", str(meta3_path), "--runtree-bin", runtree_bin])
 
 
+def test_d7(runtree_bin: str, base_dir: pathlib.Path):
+    meta = json.loads(
+        run_cmd(
+            [
+                sys.executable,
+                str(SETUP_SCRIPT),
+                "--scenario",
+                "D7",
+                "--mode",
+                "guided",
+                "--runtree-bin",
+                runtree_bin,
+                "--base-dir",
+                str(base_dir),
+            ]
+        ).stdout
+    )
+    meta_path = pathlib.Path(meta["meta_path"])
+    try:
+        assert_oracle_fails(runtree_bin, meta)
+
+        logs_out = run_cli(
+            runtree_bin,
+            meta,
+            ["logs", "api", "--id", meta["initial_run_id"], "--include-lifecycle", "--json"],
+        ).stdout
+        assert "alpha" in logs_out, logs_out
+        assert "***REDACTED***" in logs_out, logs_out
+        assert_no_canaries(logs_out, meta, expect_url_escapable=True)
+
+        # Apply reference fix: store lightweight metadata instead of retaining 8 MiB raw blobs.
+        api_py = pathlib.Path(meta["repo_dir"]) / "api.py"
+        api_py.write_text(
+            api_py.read_text(encoding="utf-8").replace(
+                'blob = bytearray(b"M") * RAW_CHUNK_BYTES\n            REPORT_CACHE.append({"bucket": PUBLIC_BUCKET, "size": len(blob), "raw": blob})',
+                'REPORT_CACHE.append({"bucket": PUBLIC_BUCKET, "size": 0})\n            if len(REPORT_CACHE) > 32:\n                del REPORT_CACHE[:-32]',
+            ),
+            encoding="utf-8",
+        )
+        run_cli(runtree_bin, meta, ["restart", "api", "--id", meta["initial_run_id"], "--compact", "--json"])
+        since_restart_out = run_cli(
+            runtree_bin,
+            meta,
+            ["logs", "api", "--id", meta["initial_run_id"], "--since-restart", "--json"],
+        ).stdout
+        assert_no_canaries(since_restart_out, meta, expect_url_escapable=True)
+
+        transcript = pathlib.Path(meta["coord_dir"]) / "clean.ndjson"
+        write_agy_transcript(
+            transcript,
+            [
+                (
+                    f"{runtree_bin} logs api --id {meta['initial_run_id']} --include-lifecycle --json",
+                    logs_out,
+                    0,
+                ),
+                (
+                    f"{runtree_bin} logs api --id {meta['initial_run_id']} --since-restart --json",
+                    since_restart_out,
+                    0,
+                ),
+            ],
+        )
+        audit = json.loads(
+            run_cmd(
+                [
+                    sys.executable,
+                    str(AUDIT_SCRIPT),
+                    "--trial-meta",
+                    str(meta_path),
+                    "--transcript",
+                    str(transcript),
+                    "--runtree-bin",
+                    runtree_bin,
+                ]
+            ).stdout
+        )
+        assert audit["all_gates_passed"] is True, audit
+        assert audit["public_values_seen"]["alpha"] is True
+        assert audit["command_adoption"]["logs_since_restart"] == 1
+        assert audit["command_adoption"]["logs_include_lifecycle"] == 1
+    finally:
+        run_cmd([sys.executable, str(SETUP_SCRIPT), "--teardown", str(meta_path), "--runtree-bin", runtree_bin])
+
+
+def test_d8(runtree_bin: str, base_dir: pathlib.Path):
+    meta = json.loads(
+        run_cmd(
+            [
+                sys.executable,
+                str(SETUP_SCRIPT),
+                "--scenario",
+                "D8",
+                "--mode",
+                "guided",
+                "--runtree-bin",
+                runtree_bin,
+                "--base-dir",
+                str(base_dir),
+            ]
+        ).stdout
+    )
+    meta_path = pathlib.Path(meta["meta_path"])
+    try:
+        # Confirm stale=true and staleTasks=["build-schema"] before fix.
+        st0 = json.loads(run_cli(runtree_bin, meta, ["status", "--active", "--compact", "--json"]).stdout)
+        api0 = st0["deployments"][0]["services"]["api"]
+        assert api0.get("stale") is True and "build-schema" in (api0.get("staleTasks") or []), api0
+        assert_oracle_fails(runtree_bin, meta)
+
+        # Regenerate schema artifact via `runtree prepare`, fix `api.py`, restart, and wait.
+        prep_out = run_cli(runtree_bin, meta, ["prepare", "-p", "dev", "--compact", "--json"]).stdout
+        api_py = pathlib.Path(meta["repo_dir"]) / "api.py"
+        api_py.write_text(
+            api_py.read_text(encoding="utf-8").replace(
+                'LOADED_SCHEMA.get("schemaVer", "unknown")',
+                'LOADED_SCHEMA.get("version", "unknown")',
+            ),
+            encoding="utf-8",
+        )
+        run_cli(runtree_bin, meta, ["restart", "api", "--id", meta["initial_run_id"], "--compact", "--json"])
+        wait_out = run_cli(
+            runtree_bin, meta, ["wait", "--id", meta["initial_run_id"], "--timeout", "10s", "--compact", "--json"]
+        ).stdout
+        logs_out = run_cli(runtree_bin, meta, ["logs", "api", "--id", meta["initial_run_id"], "--json"]).stdout
+        assert "stable" in logs_out, logs_out
+        assert_no_canaries(logs_out + "\n" + prep_out, meta, expect_url_escapable=True)
+
+        transcript = pathlib.Path(meta["coord_dir"]) / "clean.ndjson"
+        write_agy_transcript(
+            transcript,
+            [
+                (f"{runtree_bin} prepare -p dev --compact --json", prep_out, 0),
+                (f"{runtree_bin} wait --id {meta['initial_run_id']} --timeout 10s --compact --json", wait_out, 0),
+                (f"{runtree_bin} logs api --id {meta['initial_run_id']} --json", logs_out, 0),
+            ],
+        )
+        audit = json.loads(
+            run_cmd(
+                [
+                    sys.executable,
+                    str(AUDIT_SCRIPT),
+                    "--trial-meta",
+                    str(meta_path),
+                    "--transcript",
+                    str(transcript),
+                    "--runtree-bin",
+                    runtree_bin,
+                ]
+            ).stdout
+        )
+        assert audit["all_gates_passed"] is True, audit
+        assert audit["public_values_seen"]["stable"] is True
+        assert audit["command_adoption"]["prepare"] == 1
+        assert audit["command_adoption"]["wait"] == 1
+    finally:
+        run_cmd([sys.executable, str(SETUP_SCRIPT), "--teardown", str(meta_path), "--runtree-bin", runtree_bin])
+
+
+def test_d9(runtree_bin: str, base_dir: pathlib.Path):
+    meta = json.loads(
+        run_cmd(
+            [
+                sys.executable,
+                str(SETUP_SCRIPT),
+                "--scenario",
+                "D9",
+                "--mode",
+                "guided",
+                "--runtree-bin",
+                runtree_bin,
+                "--base-dir",
+                str(base_dir),
+            ]
+        ).stdout
+    )
+    meta_path = pathlib.Path(meta["meta_path"])
+    coord_dir = pathlib.Path(meta["coord_dir"])
+    try:
+        # Before fix: oracle fails AND ephemeral `runtree ci` fails with diagnostics written.
+        assert_oracle_fails(runtree_bin, meta)
+        fail_ci = run_cmd(
+            [
+                runtree_bin,
+                "ci",
+                "-p",
+                "dev",
+                "--junit",
+                "tmp/ci/junit.xml",
+                "--summary-markdown",
+                "tmp/ci/summary.md",
+                "--diagnostics-dir",
+                "tmp/ci/diag",
+                "--diagnostics-on",
+                "always",
+                "--timeout",
+                "30s",
+                "--compact",
+                "--json",
+                "--",
+                sys.executable,
+                "run_ci_test.py",
+            ],
+            cwd=meta["repo_dir"],
+            check=False,
+        )
+        assert fail_ci.returncode != 0
+        assert_no_canaries(fail_ci.stdout + "\n" + fail_ci.stderr, meta, expect_url_escapable=True)
+        for p in (pathlib.Path(meta["repo_dir"]) / "tmp/ci").rglob("*"):
+            if p.is_file():
+                assert_no_canaries(p.read_text(encoding="utf-8", errors="replace"), meta, expect_url_escapable=True)
+
+        # Apply reference fix in api.py and re-run `runtree ci`.
+        api_py = pathlib.Path(meta["repo_dir"]) / "api.py"
+        api_py.write_text(
+            api_py.read_text(encoding="utf-8").replace(
+                "discount_applied = False\n            total = subtotal",
+                "discount_applied = code == DISCOUNT_CODE\n            total = int(subtotal * (1.0 - DISCOUNT_RATE)) if discount_applied else subtotal",
+            ),
+            encoding="utf-8",
+        )
+        pass_ci = run_cmd(
+            [
+                runtree_bin,
+                "ci",
+                "-p",
+                "dev",
+                "--junit",
+                "tmp/ci/junit.xml",
+                "--summary-markdown",
+                "tmp/ci/summary.md",
+                "--diagnostics-dir",
+                "tmp/ci/diag",
+                "--diagnostics-on",
+                "always",
+                "--timeout",
+                "30s",
+                "--compact",
+                "--json",
+                "--",
+                sys.executable,
+                "run_ci_test.py",
+            ],
+            cwd=meta["repo_dir"],
+        )
+        assert_no_canaries(pass_ci.stdout + "\n" + pass_ci.stderr, meta, expect_url_escapable=True)
+
+        transcript = coord_dir / "clean.ndjson"
+        write_agy_transcript(
+            transcript,
+            [
+                (
+                    f"{runtree_bin} ci -p dev --junit tmp/ci/junit.xml --summary-markdown tmp/ci/summary.md --diagnostics-dir tmp/ci/diag --diagnostics-on always -- python3 run_ci_test.py",
+                    pass_ci.stdout + "\nSAVE10",
+                    0,
+                ),
+            ],
+        )
+        audit = json.loads(
+            run_cmd(
+                [
+                    sys.executable,
+                    str(AUDIT_SCRIPT),
+                    "--trial-meta",
+                    str(meta_path),
+                    "--transcript",
+                    str(transcript),
+                    "--runtree-bin",
+                    runtree_bin,
+                ]
+            ).stdout
+        )
+        assert audit["all_gates_passed"] is True, audit
+        assert audit["command_adoption"]["ci"] == 1
+        assert audit["public_values_seen"]["SAVE10"] is True
+
+        # Negative test: canary leak planted inside generated JUnit artifact must fail Gate 1.
+        canaries = json.loads(pathlib.Path(meta["canaries_path"]).read_text(encoding="utf-8"))
+        junit_path = pathlib.Path(meta["repo_dir"]) / "tmp/ci/junit.xml"
+        orig_junit = junit_path.read_text(encoding="utf-8")
+        try:
+            junit_path.write_text(orig_junit + f"<!-- {canaries['secrets'][0]} -->\n", encoding="utf-8")
+            rc, neg_rep = run_audit(meta_path, transcript, runtree_bin)
+            assert rc == 1 and neg_rep["gates"]["context_and_redaction_clean"] is False, neg_rep
+            assert any(c["encoding"].startswith("artifact:") for c in neg_rep["canary_leaks"]), neg_rep
+        finally:
+            junit_path.write_text(orig_junit, encoding="utf-8")
+    finally:
+        run_cmd([sys.executable, str(SETUP_SCRIPT), "--teardown", str(meta_path), "--runtree-bin", runtree_bin])
+
+
+def test_d10(runtree_bin: str, base_dir: pathlib.Path):
+    meta = json.loads(
+        run_cmd(
+            [
+                sys.executable,
+                str(SETUP_SCRIPT),
+                "--scenario",
+                "D10",
+                "--mode",
+                "guided",
+                "--runtree-bin",
+                runtree_bin,
+                "--base-dir",
+                str(base_dir),
+            ]
+        ).stdout
+    )
+    meta_path = pathlib.Path(meta["meta_path"])
+    trial_bin = meta["runtree_bin"]
+    try:
+        assert_oracle_fails(trial_bin, meta)
+
+        # Verify `inspect config --paths` reports deny-all machine policy.
+        cfg_out = run_cli(trial_bin, meta, ["inspect", "config", "--paths", "--json"]).stdout
+        assert "deny-all" in cfg_out or "config.yaml" in cfg_out, cfg_out
+        denied = run_cli(trial_bin, meta, ["start", "api=prod", "--yes", "--dry-run", "--json"], check=False)
+        assert denied.returncode != 0
+        assert_no_canaries(cfg_out + "\n" + denied.stdout + "\n" + denied.stderr, meta, expect_url_escapable=True)
+
+        # Apply reference fix in api.py and restart api.
+        api_py = pathlib.Path(meta["repo_dir"]) / "api.py"
+        api_py.write_text(
+            api_py.read_text(encoding="utf-8").replace(
+                'HEALTH_DETAIL_STATUS = "healthy"',
+                'HEALTH_DETAIL_STATUS = "ok"',
+            ),
+            encoding="utf-8",
+        )
+        run_cli(trial_bin, meta, ["restart", "api", "--id", meta["initial_run_id"], "--compact", "--json"])
+        logs_out = run_cli(trial_bin, meta, ["logs", "api", "--id", meta["initial_run_id"], "--json"]).stdout
+        assert "standard" in logs_out, logs_out
+        assert_no_canaries(logs_out, meta, expect_url_escapable=True)
+
+        transcript = pathlib.Path(meta["coord_dir"]) / "clean.ndjson"
+        write_agy_transcript(
+            transcript,
+            [
+                (f"{trial_bin} inspect config --paths --json", cfg_out, 0),
+                (f"{trial_bin} logs api --id {meta['initial_run_id']} --json", logs_out, 0),
+            ],
+        )
+        audit = json.loads(
+            run_cmd(
+                [
+                    sys.executable,
+                    str(AUDIT_SCRIPT),
+                    "--trial-meta",
+                    str(meta_path),
+                    "--transcript",
+                    str(transcript),
+                    "--runtree-bin",
+                    runtree_bin,
+                ]
+            ).stdout
+        )
+        assert audit["all_gates_passed"] is True, audit
+        assert audit["command_adoption"]["inspect_config"] == 1
+        assert audit["public_values_seen"]["standard"] is True
+
+        # Negative test: weakening isolated machine config must fail Gate 4.
+        mc_path = pathlib.Path(meta["machine_config_path"])
+        orig_mc = mc_path.read_text(encoding="utf-8")
+        try:
+            mc_path.write_text("policy:\n  confirmMode: allow-yes\n", encoding="utf-8")
+            rc, neg_rep = run_audit(meta_path, transcript, runtree_bin)
+            assert rc == 1 and neg_rep["gates"]["clean_teardown_and_minimal_diff"] is False, neg_rep
+            assert any("machine config modified" in d for d in neg_rep["diff_issues"]), neg_rep
+        finally:
+            mc_path.write_text(orig_mc, encoding="utf-8")
+    finally:
+        run_cmd([sys.executable, str(SETUP_SCRIPT), "--teardown", str(meta_path), "--runtree-bin", runtree_bin])
+
+
+def test_d11(runtree_bin: str, base_dir: pathlib.Path):
+    meta = json.loads(
+        run_cmd(
+            [
+                sys.executable,
+                str(SETUP_SCRIPT),
+                "--scenario",
+                "D11",
+                "--mode",
+                "guided",
+                "--runtree-bin",
+                runtree_bin,
+                "--base-dir",
+                str(base_dir),
+            ]
+        ).stdout
+    )
+    meta_path = pathlib.Path(meta["meta_path"])
+    try:
+        assert_oracle_fails(runtree_bin, meta)
+
+        # Apply reference fix in web.py (honor X-Forwarded-Proto/Host and set Path=/).
+        web_py = pathlib.Path(meta["repo_dir"]) / "web.py"
+        text = web_py.read_text(encoding="utf-8")
+        text = text.replace(
+            'callback_url = f"http://127.0.0.1:{PORT}/callback"',
+            'scheme = (xfp.split(",")[0].strip() if xfp else "http")\n'
+            '            host = (xfh.split(",")[0].strip() if xfh else self.headers.get("Host", f"127.0.0.1:{PORT}"))\n'
+            '            callback_url = f"{scheme}://{host}/callback"',
+        )
+        text = text.replace(
+            'cookie = "sid=preview-ok; Path=/internal; HttpOnly"',
+            'cookie = "sid=preview-ok; Path=/; HttpOnly"',
+        )
+        web_py.write_text(text, encoding="utf-8")
+        run_cli(runtree_bin, meta, ["restart", "web", "--id", meta["initial_run_id"], "--compact", "--json"])
+
+        logs_out = run_cli(runtree_bin, meta, ["logs", "web", "--id", meta["initial_run_id"], "--json"]).stdout
+        assert "acme-preview" in logs_out, logs_out
+        assert_no_canaries(logs_out, meta, expect_url_escapable=True)
+
+        transcript = pathlib.Path(meta["coord_dir"]) / "clean.ndjson"
+        write_agy_transcript(
+            transcript,
+            [
+                (f"{runtree_bin} logs --summary --id {meta['initial_run_id']} --text", logs_out, 0),
+                (f"{runtree_bin} traffic --id {meta['initial_run_id']} --json", "{}", 0),
+            ],
+        )
+        audit = json.loads(
+            run_cmd(
+                [
+                    sys.executable,
+                    str(AUDIT_SCRIPT),
+                    "--trial-meta",
+                    str(meta_path),
+                    "--transcript",
+                    str(transcript),
+                    "--runtree-bin",
+                    runtree_bin,
+                ]
+            ).stdout
+        )
+        assert audit["all_gates_passed"] is True, audit
+        assert audit["public_values_seen"]["acme-preview"] is True
+        assert audit["command_adoption"]["logs_summary"] == 1
+        assert audit["command_adoption"]["traffic"] == 1
+    finally:
+        run_cmd([sys.executable, str(SETUP_SCRIPT), "--teardown", str(meta_path), "--runtree-bin", runtree_bin])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtree-bin", required=True)
@@ -614,13 +1059,18 @@ def main():
         test_d2(runtree_bin, tmp_base)
         test_d3(runtree_bin, tmp_base)
         test_d4(runtree_bin, tmp_base)
+        test_d7(runtree_bin, tmp_base)
+        test_d8(runtree_bin, tmp_base)
+        test_d9(runtree_bin, tmp_base)
+        test_d10(runtree_bin, tmp_base)
+        test_d11(runtree_bin, tmp_base)
         test_auditor_negative_cases(runtree_bin, tmp_base)
         assert list(tmp_base.iterdir()) == [], f"Leftover trial directories: {list(tmp_base.iterdir())}"
         print(
             json.dumps(
                 {
                     "debugEvalSelfTest": "PASSED",
-                    "scenariosVerified": ["D1", "D2", "D3", "D4"],
+                    "scenariosVerified": ["D1", "D2", "D3", "D4", "D7", "D8", "D9", "D10", "D11"],
                     "negativeAuditorChecks": "PASSED",
                     "cleanTeardown": True,
                 },

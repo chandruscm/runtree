@@ -1,0 +1,21 @@
+{
+  "scenario": "D10",
+  "fixture": "synth-policy-boundary",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "standard"
+  ],
+  "allowed_edit_paths": [
+    "api.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets",
+    ".env.public"
+  ],
+  "expected_primitives": [
+    "inspect_config",
+    "logs_summary"
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "scenario": "D11",
+  "fixture": "synth-preview-routing",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "acme-preview"
+  ],
+  "allowed_edit_paths": [
+    "web.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets",
+    ".env.public"
+  ],
+  "expected_primitives": [
+    "logs_summary",
+    "traffic"
+  ]
+}

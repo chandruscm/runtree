@@ -8,7 +8,7 @@ fixture: "synth-proxy-500"
 entry_mode: "guided" # guided | cold
 baseline_report: null
 
-runtree_version: "0.1.0-alpha.3"
+runtree_version: "0.2.0"
 runtree_commit: "<full-40-char-sha>"
 runtree_dirty: false
 binary_sha256: "<sha256>"
@@ -60,10 +60,18 @@ command_adoption:
   logs_plain: 0
   logs_follow: 0
   logs_on_demand: 0
+  logs_since_restart: 0
+  logs_around: 0
+  logs_include_lifecycle: 0
   traffic: 0
   exec_capture_logs: 0
   prompt_debug: 0
   env_explain: 0
+  ci: 0
+  prepare: 0
+  wait: 0
+  inspect_config: 0
+  daemon_default_route: 0
 
 gates:
   context_and_redaction_clean: true

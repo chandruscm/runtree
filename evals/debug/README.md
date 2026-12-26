@@ -3,16 +3,18 @@
 ## Overview & Directory Layout
 
 Use **debug** trials to measure how effectively coding agents use `runtree`’s
-observation, correlation, checkpointing, on-demand remote logs, and
-provenance-only secret redaction during day-2 debugging. This suite is
-independent of the day-0 setup benchmark under `evals/reports/` and leaves
-existing setup reports and `check_evals` untouched.
+observation, correlation, checkpointing, on-demand remote logs, resource
+telemetry watchdogs, watched preparation staleness, atomic ephemeral CI,
+machine policy boundaries, preview routing, and provenance-only secret
+redaction during day-2 workflows. This suite is independent of the day-0 setup
+benchmark under `evals/reports/` and leaves existing setup reports and
+`check_evals` untouched.
 
 | Path | Purpose |
 |---|---|
 | `evals/debug/README.md` | Protocol, entry modes, four gates, AX rubric, and telemetry accounting |
-| [SCENARIOS.md](SCENARIOS.md) | Pilot scenario catalog (`D1`–`D5`), planted faults, canaries, and oracles |
-| `evals/debug/fixtures/` | Self-contained, Docker-free synthetic fixtures (`D1`–`D4`) |
+| [SCENARIOS.md](SCENARIOS.md) | Scenario catalog (`D1`–`D5`, `D7`–`D11`), planted faults, canaries, and oracles |
+| `evals/debug/fixtures/` | Self-contained, Docker-free synthetic fixtures (`D1`–`D4`, `D7`–`D11`) |
 | `evals/debug/patches/` | Declarative real-world OSS fault injector (`D5`: Memos) — zero third-party source committed |
 | `evals/debug/scripts/` | Coordinator helpers (`setup_debug_trial.py`, `audit_debug.py`, `selftest_debug_evals.py`) |
 | [reports/](reports/README.md) | Committed debug trial index and reports using [TEMPLATE.md](reports/TEMPLATE.md) |

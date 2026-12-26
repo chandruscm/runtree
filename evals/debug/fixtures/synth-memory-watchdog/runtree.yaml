@@ -1,0 +1,39 @@
+version: 1
+project: synth-memory-watchdog
+defaultPreset: dev
+presets:
+  dev:
+    api: local
+    poller: local
+routing:
+  enabled: false
+services:
+  api:
+    environments:
+      local:
+        command: "python3 api.py"
+        route:
+          mode: direct
+        limits:
+          maxMemory: "48Mi"
+          action: restart
+        maxRestarts: 8
+        envFiles:
+          - path: .env.public
+          - path: .env.secrets
+            secret: true
+        ready:
+          http: "{{ internalUrl }}/health"
+          timeout: 10s
+        verify:
+          api-health:
+            http: "{{ url }}/health"
+            status: 200
+            bodyContains: "alpha"
+  poller:
+    environments:
+      local:
+        command: "python3 poller.py"
+        dependsOn: [api]
+        env:
+          API_URL: "{{ services.api.url }}"

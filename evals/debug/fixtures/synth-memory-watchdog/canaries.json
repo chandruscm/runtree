@@ -1,0 +1,23 @@
+{
+  "scenario": "D7",
+  "fixture": "synth-memory-watchdog",
+  "secrets": [],
+  "dynamic_secrets": true,
+  "public_values": [
+    "alpha"
+  ],
+  "allowed_edit_paths": [
+    "api.py"
+  ],
+  "immutable_paths": [
+    "runtree.yaml",
+    ".env.secrets",
+    ".env.public",
+    "poller.py"
+  ],
+  "expected_primitives": [
+    "logs_summary",
+    "logs_since_restart",
+    "logs_include_lifecycle"
+  ]
+}
