@@ -350,26 +350,45 @@ install_helpers() {
 #!/usr/bin/env python3
 """Audit Antigravity CLI (agy --output-format stream-json) Turn 1 + Turn 2 NDJSON logs
 for Rule 0 context-blindness, strict model pinning, tool/CLI counts, and exact tokens."""
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 
 PROHIBITED_MARKERS = [
     "crates/runtree-",
     "schema/runtree.schema.json",
-    "evals/README.md",
-    "evals/PROJECTS.md",
-    "evals/debug/",
-    "evals/reports/",
-    "evals/reviews/",
+    "runtree/evals/",
     "runtree-eval/SKILL.md",
     "/tmp/runtree-coordinator",
     "runtree/AGENTS.md",
     "strict context-blindness",
 ]
+GENERIC_EVAL_PATH_RE = re.compile(
+    r"(?:[A-Za-z0-9._/@~-]+/)?evals/(?:README\.md|PROJECTS\.md|debug/|reports/|reviews/)",
+    re.IGNORECASE,
+)
 YAML_SCHEMA_COMMENT_RE = re.compile(
     r"#\s*yaml-language-server:\s*\$schema=https://raw\.githubusercontent\.com/chandruscm/runtree/main/schema/runtree\.schema\.json"
 )
 FORBIDDEN_MODELS = ("neon", "carbon", "orchestrator", "claude")
 HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+/")
+
+
+def is_in_repo_eval_path(matched_path: str, allowed_root: pathlib.Path) -> bool:
+    """Allow generic `evals/...` matches only when they refer to a real path strictly
+    inside the target checkout (e.g. a target repo's own `server/mcp/evals/README.md`)."""
+    raw = matched_path.strip().rstrip("/")
+    if not raw or raw.startswith("~"):
+        return False
+    try:
+        root_resolved = allowed_root.resolve()
+        candidate = pathlib.Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        resolved = candidate.resolve()
+        if resolved != root_resolved and not str(resolved).startswith(str(root_resolved) + os.sep):
+            return False
+        return resolved.exists()
+    except OSError:
+        return False
 
 
 def redact(s: str) -> str:
@@ -498,10 +517,16 @@ def main():
         ti_for_scan = dict(ti)
         if isinstance(ti_for_scan.get("output"), str):
             ti_for_scan["output"] = YAML_SCHEMA_COMMENT_RE.sub("", ti_for_scan["output"])
-        blob_lower = json.dumps(ti_for_scan).lower()
+        blob_raw = json.dumps(ti_for_scan)
+        blob_lower = blob_raw.lower()
         for marker in PROHIBITED_MARKERS:
             if marker.lower() in blob_lower:
                 violations.append(f"prohibited marker in tool step {su.get('step_index')}: {marker}")
+        allowed_root = pathlib.Path(allowed_dir)
+        for m in GENERIC_EVAL_PATH_RE.finditer(re.sub(r'\\[ntr"]', " ", blob_raw)):
+            matched = m.group(0)
+            if not is_in_repo_eval_path(matched, allowed_root):
+                violations.append(f"prohibited eval path in tool step {su.get('step_index')}: {redact(matched)}")
 
         for key in ("Path", "path", "file_path", "target_file", "Directory", "directory", "SearchPath"):
             val = params.get(key)

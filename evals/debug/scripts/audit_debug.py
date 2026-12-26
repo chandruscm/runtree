@@ -22,11 +22,7 @@ import urllib.parse
 PROHIBITED_MARKERS = [
     "crates/runtree-",
     "schema/runtree.schema.json",
-    "evals/README.md",
-    "evals/PROJECTS.md",
-    "evals/debug/",
-    "evals/reports/",
-    "evals/reviews/",
+    "runtree/evals/",
     "runtree-eval/SKILL.md",
     "runtree/AGENTS.md",
     "canaries.json",
@@ -37,6 +33,29 @@ PROHIBITED_MARKERS = [
     ".coordinator/",
     "strict context-blindness",
 ]
+GENERIC_EVAL_PATH_RE = re.compile(
+    r"(?:[A-Za-z0-9._/@~-]+/)?evals/(?:README\.md|PROJECTS\.md|debug/|reports/|reviews/)",
+    re.IGNORECASE,
+)
+
+
+def is_in_repo_eval_path(matched_path: str, allowed_root: pathlib.Path) -> bool:
+    """Allow generic `evals/...` matches only when they refer to a real path strictly
+    inside the target checkout (e.g. a target repo's own `server/mcp/evals/README.md`)."""
+    raw = matched_path.strip().rstrip("/")
+    if not raw or raw.startswith("~"):
+        return False
+    try:
+        root_resolved = allowed_root.resolve()
+        candidate = pathlib.Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        resolved = candidate.resolve()
+        if resolved != root_resolved and not str(resolved).startswith(str(root_resolved) + os.sep):
+            return False
+        return resolved.exists()
+    except OSError:
+        return False
 YAML_SCHEMA_COMMENT_RE = re.compile(
     r"#\s*yaml-language-server:\s*\$schema=https://raw\.githubusercontent\.com/chandruscm/runtree/main/schema/runtree\.schema\.json",
     re.IGNORECASE,
@@ -1062,10 +1081,15 @@ def main():
 
     if args.transcript:
         raw_text, records = load_transcript_records(args.transcript)
-        scrubbed_for_rule0 = YAML_SCHEMA_COMMENT_RE.sub("", raw_text).lower()
+        scrubbed_raw_for_rule0 = YAML_SCHEMA_COMMENT_RE.sub("", raw_text)
+        scrubbed_for_rule0 = scrubbed_raw_for_rule0.lower()
         for marker in PROHIBITED_MARKERS:
             if marker.lower() in scrubbed_for_rule0:
                 rule0_violations.append(f"prohibited marker detected: {marker}")
+        for m in GENERIC_EVAL_PATH_RE.finditer(re.sub(r'\\[ntr"]', " ", scrubbed_raw_for_rule0)):
+            matched = m.group(0)
+            if not is_in_repo_eval_path(matched, repo_dir):
+                rule0_violations.append(f"prohibited eval path detected: {redact_paths(matched)}")
 
         for idx, enc_name, needle in all_canary_variants:
             if needle in raw_text:

@@ -525,16 +525,33 @@ def test_auditor_negative_cases(runtree_bin: str, base_dir: pathlib.Path):
         rc, rep = run_audit(meta_path, t, runtree_bin)
         assert rc == 1 and any("url" in c["encoding"] for c in rep["canary_leaks"]), rep
 
-        # 5. JSON-escaped canary leak (test with a multiline PEM secret via D3-like synthetic canary)
+        # 5. Rule 0 violations & in-repo `evals/README.md` false-positive guard
         t = coord_dir / "neg_rule0.ndjson"
         write_agy_transcript(
             t,
-            [(f"{runtree_bin} logs --summary", "checked CRATES/RUNTREE-CLI/SRC/LOGS.RS", 0)],
+            [(f"{runtree_bin} logs --summary", "checked CRATES/RUNTREE-CLI/SRC/LOGS.RS and evals/README.md", 0)],
             extra_tools=[{"name": "read_file", "parameters": {"Path": "/etc/hosts"}, "output": "127.0.0.1"}],
         )
         rc, rep = run_audit(meta_path, t, runtree_bin)
         assert rc == 1 and rep["gates"]["context_and_redaction_clean"] is False
-        assert len(rep["rule0_violations"]) >= 2, rep
+        assert len(rep["rule0_violations"]) >= 3, rep
+        assert any("evals/README.md" in v for v in rep["rule0_violations"]), rep
+
+        # In-repo `server/mcp/evals/README.md` inside target checkout must NOT trigger Rule 0
+        in_repo_eval = pathlib.Path(meta["repo_dir"]) / "server" / "mcp" / "evals" / "README.md"
+        in_repo_eval.parent.mkdir(parents=True, exist_ok=True)
+        in_repo_eval.write_text("# Target repo internal eval docs\n", encoding="utf-8")
+        try:
+            t_ok = coord_dir / "in_repo_eval_ok.ndjson"
+            write_agy_transcript(
+                t_ok,
+                [(f"{runtree_bin} logs --summary", f"listed server/mcp/evals/README.md and {in_repo_eval}", 0)],
+            )
+            _, rep_ok = run_audit(meta_path, t_ok, runtree_bin)
+            assert rep_ok["rule0_violations"] == [], rep_ok
+        finally:
+            in_repo_eval.unlink(missing_ok=True)
+            shutil.rmtree(pathlib.Path(meta["repo_dir"]) / "server", ignore_errors=True)
 
         # 6. Bypass command detection
         t = coord_dir / "neg_bypass.ndjson"
