@@ -114,6 +114,9 @@ impl WorkspaceApp {
                     RunAction::Split(id, _) if !plan.protected.is_empty() => {
                         verify_live_confirm_mode(&format!("opening shell in `{id}`")).await?;
                     }
+                    RunAction::Open(id) if !plan.protected.is_empty() => {
+                        verify_live_confirm_mode(&format!("opening `{id}`")).await?;
+                    }
                     _ => {}
                 }
                 let configured = !matches!(action, RunAction::Split(..));

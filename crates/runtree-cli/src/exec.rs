@@ -11,12 +11,11 @@ use runtree_daemon::client::DaemonClient;
 use runtree_daemon::live::resolve_service_context;
 use runtree_daemon::orchestrator::{execute_adhoc_captured_raw, execute_adhoc_passthrough};
 use runtree_protocol::{
-    ExitCode, LogQueryRequest, RuntreeError, RuntreeResult, is_valid_env_key, parse_duration_ms,
+    ConfirmMode, ExitCode, LogQueryRequest, RuntreeError, RuntreeResult, is_valid_env_key,
+    parse_duration_ms,
 };
 
-use crate::lifecycle::{
-    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
-};
+use crate::lifecycle::{ConfirmationPrompt, enforce_or_prompt_confirmation};
 use crate::output::{self, outln, print_json_ok, should_emit_json};
 use crate::{is_tty_interactive, selector_arg};
 
@@ -95,32 +94,53 @@ pub(crate) async fn handle_exec_cmd(
         .map(str::to_string)
         .unwrap_or_else(|| get_default_env_name(&loaded.config));
 
-    if !dry_run {
-        let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
-        if !plan.protected.is_empty() {
-            let subject = format!("Environment \"{env}\"");
-            let decision = enforce_confirmation_policy(
-                loaded.machine.confirm_mode,
-                loaded.machine.confirm_mode_source.as_deref(),
-                yes,
-                is_tty_interactive(g_json),
-                &subject,
-                &plan.protected,
-                &format!(
-                    "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
-                    worktree_arg(&wt.path),
-                    selector_arg(&env)
-                ),
-            )?;
-            if decision == ConfirmationDecision::PromptInteractive {
-                prompt_cli_confirmation(
-                    &format!("Execute command in protected environment \"{env}\"?"),
-                    "Confirm exec",
-                    &plan.protected,
-                    &subject,
-                )?;
-            }
-        }
+    let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+    if command.is_empty() || command[0].trim().is_empty() {
+        return Err(RuntreeError::new(
+            "INVALID_ARGS",
+            "No command provided to `runtree exec`",
+            ExitCode::InvalidArgs,
+        )
+        .with_hint(
+            "Pass a command after `--`, e.g. `runtree exec -s api -- ./test` or `runtree exec -- env`.",
+        ));
+    }
+    if let Some(svc_id) = service
+        && !plan.selections.contains_key(svc_id)
+    {
+        let available: Vec<&str> = plan.selections.keys().map(String::as_str).collect();
+        return Err(RuntreeError::new(
+            "SERVICE_NOT_FOUND",
+            format!("Service \"{svc_id}\" is not enabled in environment \"{env}\""),
+            ExitCode::NotFound,
+        )
+        .with_hint(if available.is_empty() {
+            "No services are enabled in this environment.".to_string()
+        } else {
+            format!("Enabled services in \"{env}\": {}", available.join(", "))
+        }));
+    }
+    if !plan.protected.is_empty()
+        && (!dry_run || loaded.machine.confirm_mode == ConfirmMode::DenyAll)
+    {
+        let subject = format!("Environment \"{env}\"");
+        let hint = format!(
+            "If authorized, re-run with `runtree exec {} {} --yes -- ...`.",
+            worktree_arg(&wt.path),
+            selector_arg(&env)
+        );
+        let question = format!("Run command in \"{env}\"?");
+        enforce_or_prompt_confirmation(&ConfirmationPrompt {
+            confirm_mode: loaded.machine.confirm_mode,
+            source: loaded.machine.confirm_mode_source.as_deref(),
+            yes,
+            interactive_tty: is_tty_interactive(g_json),
+            subject: &subject,
+            protected: &plan.protected,
+            hint_cmd: &hint,
+            question: &question,
+            summary: "Run command",
+        })?;
     }
 
     let resolved_dep = resolve_service_context(

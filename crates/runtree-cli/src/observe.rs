@@ -15,9 +15,7 @@ use runtree_protocol::{ConfirmMode, ExitCode, RuntreeError, RuntreeResult};
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
 use crate::attach_raw::attach_pane_raw;
-use crate::lifecycle::{
-    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
-};
+use crate::lifecycle::{ConfirmationPrompt, enforce_or_prompt_confirmation};
 use crate::output::{outln, print_json_ok, should_emit_json};
 
 use crate::cli_args::Commands;
@@ -32,6 +30,7 @@ pub(crate) async fn handle_observe_cmd(
     run: RunContext<'_>,
     cmd: Commands,
 ) -> RuntreeResult<ExitCode> {
+    let commands = run.commands();
     let RunContext {
         ctx,
         wt,
@@ -261,29 +260,34 @@ pub(crate) async fn handle_observe_cmd(
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if let Some(id) = service.as_deref()
+                && !plan.selections.contains_key(id)
+            {
+                return Err(RuntreeError::new(
+                    "SERVICE_NOT_FOUND",
+                    format!("Service \"{id}\" not enabled in environment \"{env}\""),
+                    ExitCode::NotFound,
+                ));
+            }
             if !plan.protected.is_empty() {
                 let subject = format!("Environment \"{env}\"");
-                let decision = enforce_confirmation_policy(
-                    loaded.machine.confirm_mode,
-                    loaded.machine.confirm_mode_source.as_deref(),
+                let hint = format!(
+                    "If authorized, re-run with `{} shell {} --yes`.",
+                    commands.for_worktree(wt_path),
+                    selector_arg(&env)
+                );
+                let question = format!("Open shell in \"{env}\"?");
+                enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                    confirm_mode: loaded.machine.confirm_mode,
+                    source: loaded.machine.confirm_mode_source.as_deref(),
                     yes,
-                    is_tty_interactive(g_json),
-                    &subject,
-                    &plan.protected,
-                    &format!(
-                        "If authorized, re-run with `runtree shell {} {} --yes`.",
-                        worktree_arg(&wt.path),
-                        selector_arg(&env)
-                    ),
-                )?;
-                if decision == ConfirmationDecision::PromptInteractive {
-                    prompt_cli_confirmation(
-                        &format!("Open shell in protected environment \"{env}\"?"),
-                        "Confirm shell",
-                        &plan.protected,
-                        &subject,
-                    )?;
-                }
+                    interactive_tty: is_tty_interactive(g_json),
+                    subject: &subject,
+                    protected: &plan.protected,
+                    hint_cmd: &hint,
+                    question: &question,
+                    summary: "Open shell",
+                })?;
             }
             let resolved = resolve_service_context(
                 &loaded.config,
@@ -346,23 +350,18 @@ pub(crate) async fn handle_observe_cmd(
             let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
             if !plan.protected.is_empty() && loaded.machine.confirm_mode != ConfirmMode::AllowYes {
                 let subject = format!("Environment \"{env}\"");
-                let decision = enforce_confirmation_policy(
-                    loaded.machine.confirm_mode,
-                    loaded.machine.confirm_mode_source.as_deref(),
-                    false,
-                    is_tty_interactive(g_json),
-                    &subject,
-                    &plan.protected,
-                    "Inspect this selection in an interactive terminal or update machine `policy.confirmMode`.",
-                )?;
-                if decision == ConfirmationDecision::PromptInteractive {
-                    prompt_cli_confirmation(
-                        &format!("Inspect links in protected environment \"{env}\"?"),
-                        "Confirm open",
-                        &plan.protected,
-                        &subject,
-                    )?;
-                }
+                let question = format!("Inspect links in \"{env}\"?");
+                enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                    confirm_mode: loaded.machine.confirm_mode,
+                    source: loaded.machine.confirm_mode_source.as_deref(),
+                    yes: false,
+                    interactive_tty: is_tty_interactive(g_json),
+                    subject: &subject,
+                    protected: &plan.protected,
+                    hint_cmd: "Inspect this selection in an interactive terminal or update machine `policy.confirmMode`.",
+                    question: &question,
+                    summary: "Inspect links",
+                })?;
             }
             let resolved =
                 resolve_service_context(&loaded.config, &ctx.repo_root, wt, &env, false, true)
@@ -527,23 +526,18 @@ pub(crate) async fn handle_observe_cmd(
             let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
             if !plan.protected.is_empty() && loaded.machine.confirm_mode != ConfirmMode::AllowYes {
                 let subject = format!("Environment \"{env}\"");
-                let decision = enforce_confirmation_policy(
-                    loaded.machine.confirm_mode,
-                    loaded.machine.confirm_mode_source.as_deref(),
-                    false,
-                    is_tty_interactive(g_json),
-                    &subject,
-                    &plan.protected,
-                    "Inspect this selection in an interactive terminal or update machine `policy.confirmMode`.",
-                )?;
-                if decision == ConfirmationDecision::PromptInteractive {
-                    prompt_cli_confirmation(
-                        &format!("Resolve URLs in protected environment \"{env}\"?"),
-                        "Confirm url",
-                        &plan.protected,
-                        &subject,
-                    )?;
-                }
+                let question = format!("Resolve URLs in \"{env}\"?");
+                enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                    confirm_mode: loaded.machine.confirm_mode,
+                    source: loaded.machine.confirm_mode_source.as_deref(),
+                    yes: false,
+                    interactive_tty: is_tty_interactive(g_json),
+                    subject: &subject,
+                    protected: &plan.protected,
+                    hint_cmd: "Inspect this selection in an interactive terminal or update machine `policy.confirmMode`.",
+                    question: &question,
+                    summary: "Resolve URLs",
+                })?;
             }
             let resolved =
                 resolve_service_context(&loaded.config, &ctx.repo_root, wt, &env, false, true)
@@ -666,34 +660,55 @@ pub(crate) async fn handle_observe_cmd(
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
             let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if !matches!(format.as_str(), "dotenv" | "shell" | "json") {
+                return Err(RuntreeError::new(
+                    "INVALID_ARGS",
+                    format!("Unsupported --format `{format}`; expected dotenv, shell, or json"),
+                    ExitCode::InvalidArgs,
+                )
+                .with_hint("Use `--format dotenv`, `--format shell`, or `--format json`."));
+            }
+            if let Some(id) = service.as_deref()
+                && !plan.selections.contains_key(id)
+            {
+                return Err(RuntreeError::new(
+                    "SERVICE_NOT_FOUND",
+                    format!("Service \"{id}\" not found in \"{env}\""),
+                    ExitCode::NotFound,
+                ));
+            }
             if !plan.protected.is_empty()
                 && (reveal || loaded.machine.confirm_mode != ConfirmMode::AllowYes)
             {
                 let subject = format!("Environment \"{env}\"");
                 let reveal_flag = if reveal { " --reveal" } else { "" };
-                let decision = enforce_confirmation_policy(
-                    loaded.machine.confirm_mode,
-                    loaded.machine.confirm_mode_source.as_deref(),
+                let hint = format!(
+                    "If authorized, re-run with `{} env {}{reveal_flag} --yes`.",
+                    commands.for_worktree(wt_path),
+                    selector_arg(&env)
+                );
+                let (question, summary) = if reveal {
+                    (
+                        format!("Reveal environment variables for \"{env}\"?"),
+                        "Reveal env",
+                    )
+                } else {
+                    (
+                        format!("Inspect environment variables for \"{env}\"?"),
+                        "Inspect env",
+                    )
+                };
+                enforce_or_prompt_confirmation(&ConfirmationPrompt {
+                    confirm_mode: loaded.machine.confirm_mode,
+                    source: loaded.machine.confirm_mode_source.as_deref(),
                     yes,
-                    is_tty_interactive(g_json),
-                    &subject,
-                    &plan.protected,
-                    &format!(
-                        "If authorized, re-run with `runtree env {} {}{reveal_flag} --yes`.",
-                        worktree_arg(&wt.path),
-                        selector_arg(&env)
-                    ),
-                )?;
-                if decision == ConfirmationDecision::PromptInteractive {
-                    let title = if reveal {
-                        format!(
-                            "Reveal secret environment variables for protected environment \"{env}\"?"
-                        )
-                    } else {
-                        format!("Inspect protected environment \"{env}\"?")
-                    };
-                    prompt_cli_confirmation(&title, "Confirm env", &plan.protected, &subject)?;
-                }
+                    interactive_tty: is_tty_interactive(g_json),
+                    subject: &subject,
+                    protected: &plan.protected,
+                    hint_cmd: &hint,
+                    question: &question,
+                    summary,
+                })?;
             }
             let mut trace = explain
                 .as_ref()
@@ -724,14 +739,6 @@ pub(crate) async fn handle_observe_cmd(
                     RuntreeError::new("SERVICE_NOT_FOUND", "No services found", ExitCode::NotFound)
                 })?,
             };
-            if !matches!(format.as_str(), "dotenv" | "shell" | "json") {
-                return Err(RuntreeError::new(
-                    "INVALID_ARGS",
-                    format!("Unsupported --format `{format}`; expected dotenv, shell, or json"),
-                    ExitCode::InvalidArgs,
-                )
-                .with_hint("Use `--format dotenv`, `--format shell`, or `--format json`."));
-            }
             let env_map = resolved
                 .sensitive
                 .redact_env(&svc.env, &svc.tainted_env_keys, reveal);
