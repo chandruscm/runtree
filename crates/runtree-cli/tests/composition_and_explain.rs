@@ -1902,6 +1902,13 @@ services:
       local:
         <<: *server_defaults
         command: ./serve-api
+        envCommand: "printf 'INLINE_TOKEN=%s\\n' 'sensitive-env-cmd-canary'"
+      public_cmd:
+        command: ./serve-api
+        bind: { tier: null }
+        envCommand:
+          command: "echo PUBLIC_TAG=visible"
+          sensitive: false
   db:
     environments:
       staging:
@@ -1986,7 +1993,27 @@ services:
     assert_eq!(cfg["config"]["env"]["LOG_LEVEL"], "info");
     assert_eq!(cfg["config"]["env"]["LOCAL_OVERRIDE"], "yes");
     assert_eq!(cfg["config"]["env"]["API_SECRET"], "***REDACTED***");
+    assert_eq!(cfg["config"]["envCommand"], "***REDACTED***");
+    assert!(!cfg.to_string().contains("sensitive-env-cmd-canary"));
     assert_eq!(cfg["layers"].as_array().unwrap().len(), 2);
+
+    let pub_cfg = cli_json(
+        &repo,
+        &state,
+        &[
+            "inspect",
+            "config",
+            "--service",
+            "api",
+            "--env",
+            "public_cmd",
+        ],
+        0,
+    );
+    assert_eq!(
+        pub_cfg["config"]["envCommand"]["command"],
+        "echo PUBLIC_TAG=visible"
+    );
 
     // 5. `runtree --text inspect config --service api --env local` emits YAML with layers header
     let yaml_out = runtree_cmd(&state)
@@ -2010,6 +2037,7 @@ services:
     assert!(yaml_text.starts_with("# Effective configuration (layers:"));
     assert!(yaml_text.contains("dir: apps/api"));
     assert!(!yaml_text.contains("super-secret-literal-12345"));
+    assert!(!yaml_text.contains("sensitive-env-cmd-canary"));
 }
 
 #[test]

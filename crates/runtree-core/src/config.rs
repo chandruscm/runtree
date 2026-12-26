@@ -83,7 +83,7 @@ impl LoadedConfig {
     }
 
     /// Returns the anchor-expanded, layer-merged configuration (or a scoped service/environment slice)
-    /// with literal values declared under `secrets:` redacted.
+    /// with literal values declared under `secrets:` and `sensitive: true` `envCommand` bodies redacted.
     pub fn effective_config_view(
         &self,
         service: Option<&str>,
@@ -218,8 +218,35 @@ fn scrub_declared_secret_scope(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// Redacts only literal values explicitly declared in an environment or task's `secrets:` list
-/// (pure provenance — zero key-name or regex guessing).
+fn scrub_env_command_in_scope(obj: &mut serde_json::Map<String, Value>) {
+    let Some(ec) = obj.get_mut("envCommand") else {
+        return;
+    };
+    match ec {
+        Value::String(cmd) => {
+            if !cmd.trim().is_empty() {
+                *cmd = runtree_protocol::REDACTED.to_string();
+            }
+        }
+        Value::Object(map) => {
+            let is_sensitive = map
+                .get("sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if is_sensitive
+                && let Some(Value::String(cmd)) = map.get_mut("command")
+                && !cmd.trim().is_empty()
+            {
+                *cmd = runtree_protocol::REDACTED.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redacts literal values explicitly declared in an environment or task's `secrets:` list
+/// and `sensitive: true` (default) `envCommand` command text by pure provenance (zero
+/// key-name or regex guessing).
 fn scrub_effective_config_json(val: &mut Value) {
     let Value::Object(root) = val else {
         return;
@@ -228,11 +255,13 @@ fn scrub_effective_config_json(val: &mut Value) {
     if root.contains_key("secrets") {
         scrub_declared_secret_scope(root);
     }
+    scrub_env_command_in_scope(root);
     // ServiceConfig view (`inspect config <svc>`)
     if let Some(Value::Object(envs)) = root.get_mut("environments") {
         for env_val in envs.values_mut() {
             if let Value::Object(env_obj) = env_val {
                 scrub_declared_secret_scope(env_obj);
+                scrub_env_command_in_scope(env_obj);
             }
         }
     }
@@ -243,6 +272,7 @@ fn scrub_effective_config_json(val: &mut Value) {
                 for env_val in envs.values_mut() {
                     if let Value::Object(env_obj) = env_val {
                         scrub_declared_secret_scope(env_obj);
+                        scrub_env_command_in_scope(env_obj);
                     }
                 }
             }
@@ -1637,6 +1667,84 @@ services:
         assert_eq!(env["CREDS_KEY"], runtree_protocol::REDACTED);
         assert_eq!(env["CREDS_IV"], runtree_protocol::REDACTED);
         assert_eq!(env["APP_KEY_PATH"], "/etc/app/key.txt");
+    }
+
+    #[test]
+    fn effective_config_view_redacts_sensitive_env_command_and_preserves_nonsensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("runtree.yaml"),
+            r#"
+version: 1
+project: env-cmd-view
+services:
+  api:
+    environments:
+      str_default:
+        command: ./api
+        envCommand: "printf 'PROD_KEY=%s\n' 'inline-secret-alpha'"
+      obj_sensitive:
+        command: ./api
+        envCommand:
+          command: "printf 'PROD_KEY=%s\n' 'inline-secret-beta'"
+          format: dotenv
+          ttl: 5m
+          hint: "Sign in first"
+      obj_public:
+        command: ./api
+        envCommand:
+          command: "printf 'PUBLIC_MODE=standard\n'"
+          sensitive: false
+          format: dotenv
+"#,
+        )
+        .unwrap();
+        let loaded = crate::paths::with_test_home(home.path(), || {
+            load_config(dir.path(), dir.path(), None).unwrap()
+        });
+
+        // Full config view
+        let full = loaded.effective_config_view(None, None).unwrap();
+        let full_str = serde_json::to_string(&full).unwrap();
+        assert!(!full_str.contains("inline-secret-alpha"), "{full_str}");
+        assert!(!full_str.contains("inline-secret-beta"), "{full_str}");
+        assert!(full_str.contains("PUBLIC_MODE=standard"), "{full_str}");
+
+        let envs = &full["services"]["api"]["environments"];
+        assert_eq!(
+            envs["str_default"]["envCommand"],
+            runtree_protocol::REDACTED
+        );
+        assert_eq!(
+            envs["obj_sensitive"]["envCommand"]["command"],
+            runtree_protocol::REDACTED
+        );
+        assert_eq!(envs["obj_sensitive"]["envCommand"]["format"], "dotenv");
+        assert_eq!(envs["obj_sensitive"]["envCommand"]["ttl"], "5m");
+        assert_eq!(envs["obj_sensitive"]["envCommand"]["sensitive"], true);
+        assert_eq!(envs["obj_sensitive"]["envCommand"]["hint"], "Sign in first");
+        assert_eq!(
+            envs["obj_public"]["envCommand"]["command"],
+            "printf 'PUBLIC_MODE=standard\n'"
+        );
+        assert_eq!(envs["obj_public"]["envCommand"]["sensitive"], false);
+
+        // Service-scoped and direct environment-scoped views (note: no `secrets:` key!)
+        let svc_view = loaded.effective_config_view(Some("api"), None).unwrap();
+        assert_eq!(
+            svc_view["environments"]["str_default"]["envCommand"],
+            runtree_protocol::REDACTED
+        );
+        let env_view = loaded
+            .effective_config_view(Some("api"), Some("str_default"))
+            .unwrap();
+        assert_eq!(env_view["envCommand"], runtree_protocol::REDACTED);
+        let yaml = loaded
+            .effective_config_yaml(Some("api"), Some("obj_sensitive"))
+            .unwrap();
+        assert!(!yaml.contains("inline-secret-beta"), "{yaml}");
+        assert!(yaml.contains(runtree_protocol::REDACTED), "{yaml}");
     }
 
     #[test]
