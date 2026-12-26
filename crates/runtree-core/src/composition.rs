@@ -1556,7 +1556,7 @@ impl Catalog<'_> {
                         path,
                         public.entry(id.clone()).or_default(),
                         value,
-                    );
+                    )?;
                     if *name {
                         continue 'plan;
                     }

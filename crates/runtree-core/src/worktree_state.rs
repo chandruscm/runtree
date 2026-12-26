@@ -76,7 +76,16 @@ pub fn acquire_worktree_lock(worktree_path: &str) -> RuntreeResult<WorktreeLockG
                 ExitCode::GeneralError,
             )
         })?;
-    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        RuntreeError::new(
+            "WORKTREE_LOCK_ERROR",
+            format!(
+                "Failed setting permissions on worktree lockfile {}: {e}",
+                lock_path.display()
+            ),
+            ExitCode::GeneralError,
+        )
+    })?;
     let flock = Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| {
         RuntreeError::new(
             "WORKTREE_LOCK_ERROR",

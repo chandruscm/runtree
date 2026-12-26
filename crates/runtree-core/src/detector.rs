@@ -594,7 +594,7 @@ impl RuntimeSnapshot {
             let stale = !stale_tasks.is_empty();
             services.push(ServiceRuntimeStatus {
                 id: id.clone(),
-                environment: run.selections[&id].clone(),
+                environment: run.selections.get(&id).cloned().unwrap_or_default(),
                 scope,
                 origin,
                 state,

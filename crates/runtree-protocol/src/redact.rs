@@ -36,6 +36,32 @@ pub enum ExportTaint {
     },
 }
 
+impl Drop for ExportTaint {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Self::Array(items) => stack.append(items),
+            Self::Object { values, .. } => {
+                for (_, v) in std::mem::take(values) {
+                    stack.push(v);
+                }
+            }
+            Self::Clean | Self::Tainted => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::Array(items) => stack.append(items),
+                Self::Object { values, .. } => {
+                    for (_, v) in std::mem::take(values) {
+                        stack.push(v);
+                    }
+                }
+                Self::Clean | Self::Tainted => {}
+            }
+        }
+    }
+}
+
 impl ExportTaint {
     pub fn is_tainted(&self) -> bool {
         match self {
@@ -247,8 +273,12 @@ impl ExportTaint {
                         !tainted_keys.is_empty() || map.keys().any(|k| sensitive.redact(k) != *k);
                     if any_key_change {
                         for (k, mut v) in std::mem::take(map) {
-                            let child_taint = values.get(&k).unwrap_or(&Self::Clean);
-                            child_taint.redact_value(&mut v, sensitive);
+                            match values.get(&k) {
+                                Some(child_taint) => child_taint.redact_value(&mut v, sensitive),
+                                None => {
+                                    sensitive.redact_json_value(&mut v);
+                                }
+                            }
                             let out_key = if tainted_keys.contains(&k) {
                                 REDACTED.to_string()
                             } else {
@@ -258,8 +288,12 @@ impl ExportTaint {
                         }
                     } else {
                         for (k, v) in map.iter_mut() {
-                            let child_taint = values.get(k).unwrap_or(&Self::Clean);
-                            child_taint.redact_value(v, sensitive);
+                            match values.get(k) {
+                                Some(child_taint) => child_taint.redact_value(v, sensitive),
+                                None => {
+                                    sensitive.redact_json_value(v);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2460,7 +2494,7 @@ mod tests {
             values: BTreeMap::new(),
         };
         merged.merge_patch(&serde_json::json!({}), &patch_val, patch_taint);
-        if let ExportTaint::Object { values: root, .. } = merged {
+        if let ExportTaint::Object { values: root, .. } = &merged {
             if let Some(ExportTaint::Object { values: nested, .. }) = root.get("nested") {
                 assert!(nested.contains_key("keep"));
                 assert!(!nested.contains_key("drop"));

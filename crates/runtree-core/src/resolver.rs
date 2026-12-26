@@ -20,7 +20,11 @@ pub use tasks::{
     task_lock_key,
 };
 pub use template_eval::matches_env_exclude;
-pub(crate) use template_eval::{export_value_to_string, json_merge_patch};
+pub(crate) use template_eval::{
+    MAX_COMPOSED_JSON_DEPTH, MAX_INTERPOLATED_STRING_BYTES, drop_json_value,
+    export_value_to_string, json_depth_limit_error, json_merge_patch, json_value_depth,
+    template_expansion_limit_error,
+};
 pub use trace::EnvironmentTrace;
 
 use env_files::{ResolvedEnvFiles, contains_unexpanded_shell_var, resolve_env_files};
@@ -641,7 +645,7 @@ pub fn resolve_inputs(
                 value,
                 val_taint,
                 Some(svc_taints),
-            );
+            )?;
             if let Some(final_taint) = svc_taints.get(key)
                 && let Some(final_val) = exports.get(key)
             {
@@ -1331,14 +1335,22 @@ pub fn resolve_inputs(
         {
             // Scope rewrites to the origins relevant to this health URL so shared-service
             // launch fingerprints remain independent of unrelated run-scoped services.
+            let parsed_origin = url::Url::parse(raw_url)
+                .ok()
+                .map(|u| u.origin().ascii_serialization());
             h.loopback_rewrites = deployment_loopback_rewrites
                 .iter()
                 .filter(|rw| {
-                    raw_url
-                        .strip_prefix(rw.public_origin.as_str())
-                        .is_some_and(|rest| {
-                            rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
-                        })
+                    if let Some(ref origin) = parsed_origin {
+                        origin.eq_ignore_ascii_case(&rw.public_origin)
+                    } else {
+                        raw_url
+                            .get(..rw.public_origin.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&rw.public_origin))
+                            && raw_url.get(rw.public_origin.len()..).is_some_and(|rest| {
+                                rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
+                            })
+                    }
                 })
                 .cloned()
                 .collect();

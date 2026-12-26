@@ -97,6 +97,18 @@ fn eval_public_expr(
     Err(endpoint_context_error(path))
 }
 
+fn push_endpoint_bounded(out: &mut String, piece: &str, path: &str) -> RuntreeResult<()> {
+    if out.len().saturating_add(piece.len()) > crate::resolver::MAX_INTERPOLATED_STRING_BYTES {
+        return Err(crate::resolver::template_expansion_limit_error(format!(
+            "Template expansion for `{path}` exceeded maximum size of {} bytes",
+            crate::resolver::MAX_INTERPOLATED_STRING_BYTES
+        ))
+        .with_detail("field", path.into()));
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
 fn interpolate(
     raw: &str,
     selections: &Selections,
@@ -120,15 +132,17 @@ fn interpolate(
         if !key && span.start == 0 && span.end == raw.len() {
             return Ok(value);
         }
-        result.push_str(&raw[end..span.start]);
+        push_endpoint_bounded(&mut result, &raw[end..span.start], path)?;
         if key {
-            result.push_str(&crate::resolver::export_value_to_string(&value));
+            let piece = crate::resolver::export_value_to_string(&value);
+            push_endpoint_bounded(&mut result, &piece, path)?;
         } else {
-            result.push_str(value.as_str().ok_or_else(|| invalid_url(path))?);
+            let piece = value.as_str().ok_or_else(|| invalid_url(path))?;
+            push_endpoint_bounded(&mut result, piece, path)?;
         }
         end = span.end;
     }
-    result.push_str(&raw[end..]);
+    push_endpoint_bounded(&mut result, &raw[end..], path)?;
     if has_interpolation(&result) || (!key && result.contains("}}")) {
         return Err(endpoint_context_error(path));
     }
@@ -162,26 +176,78 @@ pub(super) fn render(
     contexts: ContextInputs<'_>,
     path: &str,
 ) -> RuntreeResult<Value> {
+    render_bounded(
+        value,
+        selections,
+        exports,
+        secret_exports,
+        contexts,
+        path,
+        0,
+    )
+}
+
+fn render_bounded(
+    value: &Value,
+    selections: &Selections,
+    exports: &Exports,
+    secret_exports: &SecretExports,
+    contexts: ContextInputs<'_>,
+    path: &str,
+    depth: usize,
+) -> RuntreeResult<Value> {
+    if depth > crate::resolver::MAX_COMPOSED_JSON_DEPTH {
+        return Err(crate::resolver::json_depth_limit_error().with_detail("field", path.into()));
+    }
     match value {
-        Value::String(s) => interpolate(
-            s,
-            selections,
-            exports,
-            secret_exports,
-            contexts,
-            path,
-            false,
-        ),
+        Value::String(s) => {
+            let rendered = interpolate(
+                s,
+                selections,
+                exports,
+                secret_exports,
+                contexts,
+                path,
+                false,
+            )?;
+            if depth + crate::resolver::json_value_depth(&rendered)
+                > crate::resolver::MAX_COMPOSED_JSON_DEPTH
+            {
+                crate::resolver::drop_json_value(rendered);
+                return Err(
+                    crate::resolver::json_depth_limit_error().with_detail("field", path.into())
+                );
+            }
+            Ok(rendered)
+        }
         Value::Array(items) => items
             .iter()
-            .map(|v| render(v, selections, exports, secret_exports, contexts, path))
+            .map(|v| {
+                render_bounded(
+                    v,
+                    selections,
+                    exports,
+                    secret_exports,
+                    contexts,
+                    path,
+                    depth + 1,
+                )
+            })
             .collect(),
         Value::Object(map) => map
             .iter()
             .map(|(k, v)| {
                 Ok((
                     k.clone(),
-                    render(v, selections, exports, secret_exports, contexts, path)?,
+                    render_bounded(
+                        v,
+                        selections,
+                        exports,
+                        secret_exports,
+                        contexts,
+                        path,
+                        depth + 1,
+                    )?,
                 ))
             })
             .collect(),

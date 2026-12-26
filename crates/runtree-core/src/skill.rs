@@ -544,6 +544,7 @@ pub fn write_agent_docs(
 }
 
 pub struct GuidePlan {
+    root: PathBuf,
     paths: GuidePaths,
     files: [(FileDiffSummary, String); 2],
 }
@@ -589,14 +590,93 @@ fn check_guide_path(root: &Path, path: &Path) -> RuntreeResult<()> {
     Ok(())
 }
 
-fn plan_guide(root: &Path, path: &Path, fresh: String) -> RuntreeResult<(FileDiffSummary, String)> {
-    check_guide_path(root, path)?;
-    let before = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((compute_file_diff(path, None, &fresh), fresh));
+fn read_guide_nofollow(path: &Path) -> RuntreeResult<Option<String>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(RuntreeError::new(
+                "PATH_ESCAPE",
+                format!("{} is a symbolic link.", path.display()),
+                ExitCode::InvalidArgs,
+            )
+            .with_hint(
+                "Use a regular file and directories inside this worktree for agent guides.",
+            ));
         }
         Err(e) => return Err(guide_io(path, e)),
+    };
+    let meta = file.metadata().map_err(|e| guide_io(path, e))?;
+    if !meta.is_file() {
+        return Err(RuntreeError::new(
+            "IO_ERROR",
+            format!("{} isn't a regular file.", path.display()),
+            ExitCode::GeneralError,
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| guide_io(path, e))?;
+    Ok(Some(text))
+}
+
+fn write_guide_atomic(root: &Path, path: &Path, text: &str) -> RuntreeResult<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GUIDE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    check_guide_path(root, path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| guide_io(path, e))?;
+    }
+    check_guide_path(root, path)?;
+    let parent = path.parent().unwrap_or(root);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("guide");
+    let seq = GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{file_name}.runtree-tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(|e| guide_io(path, e))?;
+    if let Err(e) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(guide_io(path, e));
+    }
+    drop(file);
+    if let Err(e) = check_guide_path(root, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(guide_io(path, e));
+    }
+    Ok(())
+}
+
+fn plan_guide(root: &Path, path: &Path, fresh: String) -> RuntreeResult<(FileDiffSummary, String)> {
+    check_guide_path(root, path)?;
+    let Some(before) = read_guide_nofollow(path)? else {
+        return Ok((compute_file_diff(path, None, &fresh), fresh));
     };
     let section = fresh[fresh.find(AGENTS_SECTION_START).unwrap()..].trim_end();
     let after = match (
@@ -637,6 +717,7 @@ pub fn plan_agent_docs(
         build_agents_md_snippet(config)
     );
     Ok(GuidePlan {
+        root: root.to_path_buf(),
         paths: paths.clone(),
         files: [
             plan_guide(root, &paths.skill, render_agent_skill(config))?,
@@ -652,10 +733,7 @@ impl GuidePlan {
             .zip(&self.files)
         {
             if change.status != "unchanged" {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| guide_io(path, e))?;
-                }
-                fs::write(path, text).map_err(|e| guide_io(path, e))?;
+                write_guide_atomic(&self.root, path, text)?;
             }
         }
         let changes = self.files.map(|(change, _)| change);

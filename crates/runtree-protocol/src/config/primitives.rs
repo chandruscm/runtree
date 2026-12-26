@@ -318,13 +318,24 @@ pub fn parse_duration_ms(value: &str) -> RuntreeResult<u64> {
             ExitCode::InvalidArgs,
         )
     })?;
+    const MAX_DURATION_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
     let mult = match &caps[2] {
         "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
         _ => unreachable!(),
     };
-    Ok(amount.saturating_mul(mult))
+    let ms = amount
+        .checked_mul(mult)
+        .filter(|&v| v <= MAX_DURATION_MS)
+        .ok_or_else(|| {
+            RuntreeError::new(
+                "CONFIG_INVALID",
+                "Duration exceeds the supported maximum (365 days)",
+                ExitCode::InvalidArgs,
+            )
+        })?;
+    Ok(ms)
 }
 
 pub(super) fn default_true() -> bool {

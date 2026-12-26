@@ -102,7 +102,6 @@ fn is_http_scheme(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 fn is_personal_authorized_app(
     url: &str,
     app_name: &str,
@@ -128,6 +127,29 @@ fn is_personal_authorized_app(
         return true;
     }
     p.apps.values().any(|v| v.trim() == target)
+}
+
+/// Validates a repository-supplied macOS `open -a` target so untrusted repo YAML cannot pass
+/// filesystem paths (such as `./evil.app` or `/tmp/payload.app`) or flag-like arguments to `open`.
+#[cfg(any(target_os = "macos", test))]
+fn is_safe_macos_app_name(app_name: &str) -> bool {
+    let trimmed = app_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    if trimmed.starts_with('.') || trimmed.starts_with('-') {
+        return false;
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.ends_with(".app")
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -205,8 +227,18 @@ pub fn open_link_with_preferences(
     #[cfg(target_os = "macos")]
     {
         if let Some(app_name) = app.map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_personal_authorized_app(url, app_name, prefs)
+                && !is_safe_macos_app_name(app_name)
+            {
+                return Ok(OpenOutcome::AppFallback {
+                    requested_app: Some(app_name.to_string()),
+                    reason: format!(
+                        "Refused to launch `{app_name}` from repository config because it is not a bare application name; configure trusted app paths in `~/.runtree/config.yaml` under `open.apps` or `open.schemes`."
+                    ),
+                });
+            }
             let out = Command::new("open")
-                .args(["-a", app_name, url])
+                .args(["-a", app_name, "--", url])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -399,5 +431,31 @@ mod tests {
             "personal-viewer",
             Some(&prefs)
         ));
+    }
+
+    #[test]
+    fn macos_repo_app_name_validation_rejects_paths_and_flags() {
+        assert!(is_safe_macos_app_name("Google Chrome"));
+        assert!(is_safe_macos_app_name("TablePlus"));
+        assert!(is_safe_macos_app_name("Firefox Developer Edition"));
+
+        for bad in [
+            "",
+            "   ",
+            "./evil.app",
+            "/tmp/evil.app",
+            "/Applications/Evil.app",
+            "Evil.app",
+            "../Evil",
+            "-b",
+            ".hidden",
+            "foo\\bar",
+            "bad\napp",
+        ] {
+            assert!(
+                !is_safe_macos_app_name(bad),
+                "expected `{bad}` to be rejected as untrusted macOS app target"
+            );
+        }
     }
 }

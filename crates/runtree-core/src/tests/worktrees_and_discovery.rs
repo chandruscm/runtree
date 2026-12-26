@@ -1014,3 +1014,26 @@ services:
         runtree_protocol::ServiceState::Starting
     );
 }
+
+#[test]
+fn ensure_secure_dir_enforces_0700_and_rejects_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let fresh = tmp.path().join("nested").join("state");
+    paths::ensure_secure_dir(&fresh).unwrap();
+    let mode = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+
+    // Tightens overly permissive existing directory back to 0o700.
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o755)).unwrap();
+    paths::ensure_secure_dir(&fresh).unwrap();
+    let mode_after = fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_after, 0o700);
+
+    // Rejects symlinked target.
+    let link = tmp.path().join("state-link");
+    std::os::unix::fs::symlink(&fresh, &link).unwrap();
+    let err = paths::ensure_secure_dir(&link).unwrap_err();
+    assert_eq!(err.code, "INSECURE_PATH");
+}

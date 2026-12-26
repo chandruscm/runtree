@@ -123,6 +123,8 @@ fn macos_clonefile(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    // SAFETY: `clonefile` is a standard macOS libc symbol (`<sys/clonefile.h>`) matching
+    // `int clonefile(const char *src, const char *dst, uint32_t flags)`.
     unsafe extern "C" {
         fn clonefile(
             src: *const nix::libc::c_char,
