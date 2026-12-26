@@ -91,6 +91,9 @@ impl SystemProcessSnapshot {
 
         let mut processes = BTreeMap::new();
         for (pid, proc_info) in sys.processes() {
+            if proc_info.thread_kind().is_some() {
+                continue;
+            }
             let pid_u32 = pid.as_u32();
             let ppid = proc_info.parent().map(Pid::as_u32);
             let owned_tokens: Vec<String> = proc_info
@@ -150,6 +153,9 @@ impl SystemProcessSnapshot {
         );
         let mut children_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for (pid, proc_info) in sys.processes() {
+            if proc_info.thread_kind().is_some() {
+                continue;
+            }
             if let Some(ppid) = proc_info.parent() {
                 children_map
                     .entry(ppid.as_u32())
@@ -288,6 +294,32 @@ pub fn parse_proc_net_tcp_listening_inodes(content: &str) -> Vec<(u16, u64)> {
         .into_iter()
         .map(|row| (row.port, row.inode))
         .collect()
+}
+
+/// Checks Linux `/proc/net/tcp` and `/proc/net/tcp6` for any system-wide `TCP_LISTEN` (`0A`)
+/// socket bound to `port` (visible across all UIDs, including root-owned `docker-proxy`).
+/// Returns `None` on non-Linux platforms or when neither table is readable.
+#[cfg(target_os = "linux")]
+pub fn has_system_tcp_listener_on_port(port: u16) -> Option<bool> {
+    let mut read_any = false;
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        read_any = true;
+        if parse_proc_net_tcp_listeners(&content)
+            .iter()
+            .any(|row| row.port == port)
+        {
+            return Some(true);
+        }
+    }
+    read_any.then_some(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn has_system_tcp_listener_on_port(_port: u16) -> Option<bool> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -560,6 +592,9 @@ impl ProcessTreeSampler {
         let mut children_by_parent: std::collections::HashMap<u32, Vec<u32>> =
             std::collections::HashMap::new();
         for (pid, proc_info) in procs {
+            if proc_info.thread_kind().is_some() {
+                continue;
+            }
             if let Some(ppid) = proc_info.parent() {
                 children_by_parent
                     .entry(ppid.as_u32())
@@ -579,7 +614,9 @@ impl ProcessTreeSampler {
             let mut cpu_percent = 0.0f32;
             let mut process_count = 0u32;
             while let Some(cur) = queue.pop_front() {
-                if let Some(p) = procs.get(&Pid::from_u32(cur)) {
+                if let Some(p) = procs.get(&Pid::from_u32(cur))
+                    && (cur == root || p.thread_kind().is_none())
+                {
                     rss_bytes = rss_bytes.saturating_add(p.memory());
                     let cpu = p.cpu_usage();
                     if cpu.is_finite() && cpu >= 0.0 {
@@ -747,5 +784,43 @@ mod tests {
         assert_eq!(format_bytes_compact(512 * 1024), "512Ki");
         assert_eq!(format_bytes_compact(142 * 1024 * 1024), "142Mi");
         assert_eq!(format_bytes_compact(2 * 1024 * 1024 * 1024), "2.0Gi");
+    }
+
+    #[test]
+    fn process_tree_sampler_does_not_multiply_rss_or_count_across_threads() {
+        use std::sync::{Arc, Barrier};
+
+        let barrier_ready = Arc::new(Barrier::new(9));
+        let barrier_exit = Arc::new(Barrier::new(9));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let ready = Arc::clone(&barrier_ready);
+            let exit = Arc::clone(&barrier_exit);
+            handles.push(std::thread::spawn(move || {
+                ready.wait();
+                exit.wait();
+            }));
+        }
+        barrier_ready.wait();
+
+        let mut sampler = ProcessTreeSampler::new();
+        let pid = std::process::id();
+        let sample = sampler
+            .sample_roots(&[pid])
+            .remove(&pid)
+            .expect("current process should be sampled");
+
+        barrier_exit.wait();
+        for h in handles {
+            h.join().expect("worker thread should exit cleanly");
+        }
+
+        // On Linux, OS threads in `/proc/<pid>/task/<tid>` share TGID memory and must not
+        // inflate `process_count` or multiply `rss_bytes` by thread count.
+        assert!(
+            sample.process_count < 8,
+            "threads must not be counted as separate processes: {sample:?}"
+        );
+        assert!(sample.rss_bytes > 0, "expected positive RSS: {sample:?}");
     }
 }
