@@ -109,7 +109,7 @@ fn effective_service_route_mode(
 /// Include every rendered choice and instruction in guide drift detection.
 pub fn compute_skill_fingerprint(config: &RuntreeConfig) -> String {
     fnv1a64_hex(&format!(
-        "guide:14\n{}",
+        "guide:15\n{}",
         render_operating_instructions(config)
     ))
 }
@@ -270,7 +270,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
 Replace PAIRS with every required `service=environment` pair. Use explicit choices or a complete preset.
 
 1. Check `runtree status --active --compact --json` for existing runs. Read `deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness` (`readiness` in `start --json`) separately. Look for `services.<id>.url` and, when different, `services.<id>.originUrl`. Full `status --json` includes both under `worktrees[].deployments[]`.
-2. Review the project with `runtree inspect --text`. Compare inputs with `runtree inspect diff A --vs B --text`. `env.changed[].redactedDifference` flags changes to hidden values.
+2. Review the project with `runtree inspect --text`, check active config layers with `runtree inspect config --paths`, and compare inputs with `runtree inspect diff A --vs B --text`. `env.changed[].redactedDifference` flags changes to hidden values.
 3. Check one selection with `runtree explain PAIRS --text`. JSON shows startup order in `launchWaves` and missing services in `error.details.missing`. Full JSON includes `services.<id>.requirements`, `prerequisitesCount`, `verifyCount` and `services.<id>.optionalReads`. Compact output may omit empty values. Use `--text` for readable output in pipes.
 4. Preview file setup and Git visibility with `runtree wt setup --dry-run --text`. Leave application `.env` files intact.
 5. When authorized, run `runtree start {start_target} --compact --json`. Ask before using `--yes`. Verify application behavior.
@@ -287,11 +287,16 @@ For help running the project locally use `runtree prompt onboard`. To investigat
     let mut has_urls = false;
     let mut has_proxy = false;
     let mut has_on_demand_logs = false;
+    let mut has_memory_limit = false;
     for env in config.environments() {
         let mode = effective_service_route_mode(config, env);
         has_urls |= mode.is_some() || env.url.is_some();
         has_proxy |= mode == Some(RouteMode::Proxy);
         has_on_demand_logs |= env.logs.is_some();
+        has_memory_limit |= env
+            .limits
+            .as_ref()
+            .is_some_and(|l| !l.max_memory.trim().is_empty());
         if mode == Some(RouteMode::Direct) {
             let host = match &env.route {
                 Some(ServiceRouteConfig::Detailed(route)) => route.host.as_deref(),
@@ -307,16 +312,21 @@ For help running the project locally use `runtree prompt onboard`. To investigat
         "## Observe and debug".to_string(),
         String::new(),
         "1. Start with `runtree logs --summary --id ID --text` for service states, log rates, and recent errors.".to_string(),
-        "2. Drill down with `runtree logs [SERVICES...] --id ID --text` using `--after CURSOR`, `logs mark NAME` / `--since-mark` / `--between A..B`, `--exclude PATTERN`, `--grep PATTERN -B 2 -A 5`, `--count`, or `--plain`. Prefer bounded `--wait-for PATTERN --timeout 10s` / `--wait-quiet 500ms` over unbounded `-f` in non-interactive shells.".to_string(),
+        "2. Drill down with `runtree logs [SERVICES...] --id ID --text` using `--after CURSOR`, `logs mark NAME` / `--since-mark` / `--between A..B`, `--include-lifecycle`, `--since-restart`, `--exclude PATTERN`, `--grep PATTERN -B 2 -A 5`, `--count`, or `--plain`. Prefer bounded `--wait-for PATTERN --timeout 10s` / `--wait-quiet 500ms` over unbounded `-f` in non-interactive shells.".to_string(),
         "3. Reproduce and capture service logs in one call with `runtree exec --capture-logs all --settle 250ms --id ID -- <cmd>`.".to_string(),
         "4. Rolled-back starts retain redacted crash logs in RAM for 15 minutes (`runtree logs --id ID --text` or `runtree prompt debug --id ID`).".to_string(),
     ];
-    if has_proxy || has_on_demand_logs {
+    if has_proxy || has_on_demand_logs || has_memory_limit {
         debug_lines.push(String::new());
+    }
+    if has_memory_limit {
+        debug_lines.push(
+            "- Services with `limits.maxMemory` report live `rssBytes` and `restarts` in `runtree status --id ID --compact --json` and emit `memory-limit-exceeded` events visible with `runtree logs --include-lifecycle --since-restart --id ID --text`.".to_string(),
+        );
     }
     if has_proxy {
         debug_lines.push(
-            "- Inspect proxied HTTP failures with `runtree traffic --id ID --errors --text`; pass `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` directly into `runtree logs --request-id REQ_ID --id ID --text`.".to_string(),
+            "- Inspect proxied HTTP failures with `runtree traffic --id ID --errors --text` and live routes with `runtree status --routes` / `runtree daemon routes` (`runtree daemon default-route --id ID` retargets fallback traffic); pass `X-Request-Id`, W3C `traceId`, or `Server-Timing: trace;desc` directly into `runtree logs --request-id REQ_ID --id ID --text`.".to_string(),
         );
     }
     if has_on_demand_logs {
@@ -389,7 +399,16 @@ For help running the project locally use `runtree prompt onboard`. To investigat
                 format!("- `runtree run {id} --id ID`{desc} ({})", labels.join(", "))
             })
             .collect();
-        sections.push(format!("## Tasks\n\n{}\n\nFor trigger behavior and recovery see `runtree docs --section tasks`.", task_lines.join("\n")));
+        let has_notify_only = config
+            .tasks
+            .values()
+            .any(|t| t.watch.as_ref().is_some_and(|w| w.options().notify_only));
+        let stale_note = if has_notify_only {
+            "\n\nWatched tasks with `notifyOnly: true` mark owning services `stale: true` with `staleTasks` in `status`; run `runtree prepare` or `runtree run <task>`, then `runtree restart` and `runtree wait` to settle."
+        } else {
+            ""
+        };
+        sections.push(format!("## Tasks\n\n{}{stale_note}\n\nFor trigger behavior and recovery see `runtree docs --section tasks`.", task_lines.join("\n")));
     }
     sections.join("\n\n")
 }

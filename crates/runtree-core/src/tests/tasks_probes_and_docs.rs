@@ -1599,7 +1599,48 @@ services:
         "{proxy_guide}"
     );
     assert!(
+        proxy_guide.contains("runtree status --routes"),
+        "{proxy_guide}"
+    );
+    assert!(
+        proxy_guide.contains("runtree daemon default-route"),
+        "{proxy_guide}"
+    );
+    assert!(
+        proxy_guide.contains("runtree inspect config --paths"),
+        "{proxy_guide}"
+    );
+    assert!(proxy_guide.contains("--include-lifecycle"), "{proxy_guide}");
+    assert!(proxy_guide.contains("--since-restart"), "{proxy_guide}");
+    assert!(
         !proxy_guide.contains("onDemandLogs"),
         "config without url logs: should omit onDemandLogs line: {proxy_guide}"
     );
+
+    let v02_cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+        r#"
+version: 1
+project: v02-observability
+tasks:
+  build-schema:
+    command: ./build-schema
+    watch:
+      paths: [schema.json]
+      notifyOnly: true
+services:
+  api:
+    environments:
+      local:
+        command: ./serve-api
+        prepare: [build-schema]
+        limits:
+          maxMemory: 64Mi
+          action: restart
+"#,
+    )
+    .unwrap();
+    let v02_guide = skill::render_operating_instructions(&v02_cfg);
+    assert!(v02_guide.contains("limits.maxMemory"), "{v02_guide}");
+    assert!(v02_guide.contains("memory-limit-exceeded"), "{v02_guide}");
+    assert!(v02_guide.contains("staleTasks"), "{v02_guide}");
 }

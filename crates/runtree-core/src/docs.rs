@@ -351,7 +351,8 @@ requesting shell's PATH. Restore compatible inputs or coordinate a restart with 
 Managed processes run in daemon-owned PTYs by default (`stdio: auto`). When PTY allocation is blocked
 (such as in headless sandboxes without `/dev/pts`), `stdio: auto` falls back cleanly to piped
 stdout/stderr (`transport: "pipe"`, skipping the companion shell split and `FORCE_COLOR=1`). Set
-`stdio: pipe` or `RUNTREE_STDIO=pipe` to force pipe mode, or `stdio: pty` to require a PTY
+`stdio: pipe` or `RUNTREE_STDIO=pipe` to force pipe mode (also useful for non-interactive commands
+or shims that would otherwise block on an interactive TTY prompt), or `stdio: pty` to require a PTY
 (`PTY_OPEN_FAILED`). `NO_COLOR` suppresses `FORCE_COLOR=1` in PTY mode; `attach --raw` rejects pipe
 panes with `PANE_NOT_A_PTY`. The default PTY panes are the runner and a debug `$SHELL` in the service
 directory with resolved variables. Customize `layout` and `splits`. Declared URLs and configuration
@@ -362,7 +363,9 @@ providers have no runner. `configured` alone establishes no availability.
 - **Ephemeral scratch directories:** `{{ run.dir }}` (`RUNTREE_RUN_DIR`) provides a `0700` per-run
   directory under `<state-dir>/runs/<run-id>`, pruned when the run stops or when a fresh daemon boots.
   `{{ worktree.dataDir }}` (`RUNTREE_WORKTREE_DATA_DIR`) provides a `0700` per-worktree directory under
-  `<state-dir>/worktree-data/`, pruned on `wt rm` and `wt gc`. Both enforce scope-variance rules
+  `<state-dir>/worktree-data/`, pruned on `wt rm` and `wt gc` (on Linux, avoid bind-mounting it into
+  containers running under a different UID unless ownership matches; prefer container-managed volumes
+  cleaned via `worktree.preRemove`). Both enforce scope-variance rules
   (`run.dir` is rejected in `worktree`/`repository` scopes; `worktree.dataDir` is rejected in
   `repository` scope).
 - **Live telemetry and memory limits:** The daemon samples each managed runner's full process tree
@@ -1255,7 +1258,9 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
   `mandatoryCoupling`, `verifyOnlyCoupling`, `fixedPortCollision`, `fixedPortWorktreeHazard`,
   `unboundContextRecord`, `unusedContext`, `deferredIssue`).
 - `runtree inspect config --service SVC --env ENV --text` prints the post-anchor, post-override
-  effective YAML definition for a service environment (or the whole config when omitted).
+  effective YAML definition for a service environment (or the whole config when omitted), redacting
+  declared `secrets:` literals and `sensitive: true` (default) `envCommand` command text by
+  provenance while preserving `sensitive: false` commands verbatim.
 - `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` compares
   resolved endpoints, public `exports` and process `env` between two selections side-by-side with
   per-variable provenance and redaction, listing both changed inputs and unchanged inputs grouped
