@@ -61,6 +61,15 @@ or coordinator review.
 
 ## Reviews
 
+- [Review 007 · Round 4 full 16-project catalog on `4256e91` (`v0.2.0`)](007-round-4-full-catalog.md) —
+  full 16-project fresh sweep on `v0.2.0` (`12/16` formal 4/4 pass — all-time
+  high, `16/16` Gate 4 clean teardown, `12/16` perfect `12/12` rubric, `12/14`
+  passing `runtree ci` OSS smoke probes), verification of Round 3 P0
+  `wt rm --force` orphan-container fix (`kafbat`, `librechat`, `langfuse` all
+  flipped to 4/4), organic `v0.2.0` adoption (`{{ worktree.dataDir }}`,
+  `{{ run.dir }}`, `afterStop`), P1 Linux `ProcessTreeSampler` per-TID RSS
+  overcount, P1 fixed-port `TIME_WAIT` `PORT_IN_USE` false positive, and
+  cross-reference to Debug Review 002.
 - [Review 006 · Round 3 full 16-project catalog on `8e6f94a`](006-round-3-full-catalog.md) —
   full 16-project fresh sweep (13/16 passed Gates 1–3, 9/16 formal 4/4 pass;
   `-38.0%` CLI errors, `-13.4%` setup time, `11.44/12` mean rubric), empirical
