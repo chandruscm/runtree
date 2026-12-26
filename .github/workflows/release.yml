@@ -149,7 +149,8 @@ jobs:
             echo "::notice::HOMEBREW_TAP_GITHUB_TOKEN is not configured; skipping automatic chandruscm/homebrew-tap push. Rendered dist-all/runtree.rb is attached to the GitHub Release."
             exit 0
           fi
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/chandruscm/homebrew-tap.git" /tmp/homebrew-tap
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${TAP_TOKEN}" | base64 -w 0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone "https://github.com/chandruscm/homebrew-tap.git" /tmp/homebrew-tap
           mkdir -p /tmp/homebrew-tap/Formula
           cp dist-all/runtree.rb /tmp/homebrew-tap/Formula/runtree.rb
           cd /tmp/homebrew-tap
@@ -160,7 +161,7 @@ jobs:
             echo "Formula/runtree.rb is already up to date for ${RELEASE_VERSION}"
           else
             git commit -m "runtree ${RELEASE_VERSION}"
-            git push origin HEAD:main
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin HEAD:main
           fi
 
   publish-npm:

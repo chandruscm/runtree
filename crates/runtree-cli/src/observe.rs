@@ -11,10 +11,13 @@ use runtree_core::resolver::{contains_unallocated_port, get_default_env_name};
 use runtree_core::runtime::default_interactive_shell;
 
 use runtree_daemon::live::resolve_service_context;
-use runtree_protocol::{ExitCode, RuntreeError, RuntreeResult};
+use runtree_protocol::{ConfirmMode, ExitCode, RuntreeError, RuntreeResult};
 use runtree_tui::{TuiLaunchOptions, run_tui};
 
 use crate::attach_raw::attach_pane_raw;
+use crate::lifecycle::{
+    ConfirmationDecision, enforce_confirmation_policy, prompt_cli_confirmation,
+};
 use crate::output::{outln, print_json_ok, should_emit_json};
 
 use crate::cli_args::Commands;
@@ -78,6 +81,7 @@ pub(crate) async fn handle_observe_cmd(
             follow,
             plain,
             pane,
+            yes,
             compact,
         } => {
             let active_run = if g_id.is_some() && g_env.is_none() {
@@ -153,6 +157,7 @@ pub(crate) async fn handle_observe_cmd(
                 follow,
                 plain,
                 pane,
+                yes,
                 compact,
                 json_flag: g_json,
                 explicit_id: g_id.map(str::to_string),
@@ -249,11 +254,37 @@ pub(crate) async fn handle_observe_cmd(
         Commands::Shell {
             service,
             configured,
+            yes,
         } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if !plan.protected.is_empty() {
+                let subject = format!("Environment \"{env}\"");
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    is_tty_interactive(g_json),
+                    &subject,
+                    &plan.protected,
+                    &format!(
+                        "If authorized, re-run with `runtree shell {} {} --yes`.",
+                        worktree_arg(&wt.path),
+                        selector_arg(&env)
+                    ),
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        &format!("Open shell in protected environment \"{env}\"?"),
+                        "Confirm shell",
+                        &plan.protected,
+                        &subject,
+                    )?;
+                }
+            }
             let resolved = resolve_service_context(
                 &loaded.config,
                 &ctx.repo_root,
@@ -284,17 +315,23 @@ pub(crate) async fn handle_observe_cmd(
                     )
                 })?;
             let shell = default_interactive_shell();
-            let status = Command::new(&shell)
-                .current_dir(&svc.cwd)
-                .envs(&svc.env)
-                .status()
-                .map_err(|e| {
-                    RuntreeError::new(
-                        "SHELL_SPAWN_FAILED",
-                        format!("Failed spawning {shell}: {e}"),
-                        ExitCode::GeneralError,
-                    )
-                })?;
+            let mut cmd = Command::new(&shell);
+            cmd.current_dir(&svc.cwd);
+            if !svc.env_exclude.is_empty() {
+                for (host_key, _) in std::env::vars() {
+                    if runtree_core::resolver::matches_env_exclude(&host_key, &svc.env_exclude) {
+                        cmd.env_remove(host_key);
+                    }
+                }
+            }
+            cmd.envs(&svc.env);
+            let status = cmd.status().map_err(|e| {
+                RuntreeError::new(
+                    "SHELL_SPAWN_FAILED",
+                    format!("Failed spawning {shell}: {e}"),
+                    ExitCode::GeneralError,
+                )
+            })?;
             Ok(if status.success() {
                 ExitCode::Ok
             } else {
@@ -579,12 +616,43 @@ pub(crate) async fn handle_observe_cmd(
             configured,
             format,
             reveal,
+            yes,
             refresh_env,
         } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if !plan.protected.is_empty()
+                && (reveal || loaded.machine.confirm_mode != ConfirmMode::AllowYes)
+            {
+                let subject = format!("Environment \"{env}\"");
+                let reveal_flag = if reveal { " --reveal" } else { "" };
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    yes,
+                    is_tty_interactive(g_json),
+                    &subject,
+                    &plan.protected,
+                    &format!(
+                        "If authorized, re-run with `runtree env {} {}{reveal_flag} --yes`.",
+                        worktree_arg(&wt.path),
+                        selector_arg(&env)
+                    ),
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    let title = if reveal {
+                        format!(
+                            "Reveal secret environment variables for protected environment \"{env}\"?"
+                        )
+                    } else {
+                        format!("Inspect protected environment \"{env}\"?")
+                    };
+                    prompt_cli_confirmation(&title, "Confirm env", &plan.protected, &subject)?;
+                }
+            }
             let mut trace = explain
                 .as_ref()
                 .map(|_| runtree_core::resolver::EnvironmentTrace::default());

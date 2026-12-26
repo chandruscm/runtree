@@ -568,6 +568,9 @@ pub(crate) enum Commands {
         /// Run only this exact project check ID or service.check ID
         #[arg(long)]
         check: Option<String>,
+        /// Approve environments and shared settings that require confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Emit concise minified JSON omitting verbose timing on passing checks
         #[arg(long)]
         compact: bool,
@@ -691,6 +694,9 @@ pub(crate) enum Commands {
         /// Specific split pane name (defaults to runner pane)
         #[arg(long)]
         pane: Option<String>,
+        /// Approve on-demand remote log hooks in environments that require confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Emit concise minified single-line JSON
         #[arg(long, global = true)]
         compact: bool,
@@ -825,6 +831,9 @@ pub(crate) enum Commands {
         /// Use configured values before live route port/host injection
         #[arg(long)]
         configured: bool,
+        /// Approve opening a shell in environments that require confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Open a configured browser URL or native app link
@@ -859,6 +868,9 @@ pub(crate) enum Commands {
         /// Reveal secret values unredacted
         #[arg(long)]
         reveal: bool,
+        /// Approve revealing secrets or inspecting protected environments that require confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
         /// Bypass daemon RAM cache and re-evaluate `envCommand:` dynamic secret/config fetchers
         #[arg(long)]
         refresh_env: bool,

@@ -65,6 +65,7 @@ pub(crate) struct LogsCmdOptions {
     pub(crate) follow: bool,
     pub(crate) plain: bool,
     pub(crate) pane: Option<String>,
+    pub(crate) yes: bool,
     pub(crate) compact: bool,
     pub(crate) json_flag: bool,
     pub(crate) explicit_id: Option<String>,
