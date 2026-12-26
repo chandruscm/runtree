@@ -16,7 +16,7 @@ use runtree_protocol::{
 };
 
 use crate::init;
-use crate::output::{self, outln, print_json_ok, should_emit_json};
+use crate::output::{self, outln, print_json_ok_compact, should_emit_json};
 
 /// Preserve the caller's targets when a command is copied into another shell.
 pub(crate) struct CommandContext {
@@ -121,6 +121,7 @@ pub(crate) async fn handle_prompt_cmd(
     env_name: Option<&str>,
     explicit_id: Option<&str>,
     copy: bool,
+    compact: bool,
     json_flag: bool,
 ) -> RuntreeResult<ExitCode> {
     let repo_root = PathBuf::from(&ctx.repo_root);
@@ -187,7 +188,33 @@ pub(crate) async fn handle_prompt_cmd(
                         ..Default::default()
                     },
                 )?;
-                serde_json::to_string_pretty(&snap.status).unwrap_or_default()
+                if compact {
+                    let deployments: Vec<serde_json::Value> = snap
+                        .status
+                        .worktrees
+                        .iter()
+                        .flat_map(|w| w.deployments.iter())
+                        .map(crate::status::build_compact_deployment_json)
+                        .collect();
+                    let compact_val = if deployments.len() == 1 {
+                        deployments.into_iter().next().unwrap_or_else(|| json!({}))
+                    } else {
+                        json!({
+                            "runId": run_id,
+                            "worktree": wt.slug,
+                            "deployments": deployments,
+                        })
+                    };
+                    serde_json::to_string(&compact_val).unwrap_or_default()
+                } else {
+                    serde_json::to_string_pretty(&snap.status).unwrap_or_default()
+                }
+            } else if compact {
+                serde_json::to_string(&json!({
+                    "runId": run_id,
+                    "worktree": wt.slug,
+                }))
+                .unwrap_or_default()
             } else {
                 serde_json::to_string_pretty(&json!({
                     "runId": run_id,
@@ -261,7 +288,8 @@ pub(crate) async fn handle_prompt_cmd(
                         key: run_key,
                         run_id: Some(run_id.clone()),
                         services: svcs,
-                        lines: Some(60),
+                        lines: Some(if compact { 25 } else { 60 }),
+                        max_bytes: if compact { 8 * 1024 } else { 16 * 1024 },
                         include_proxy: true,
                         include_lifecycle: true,
                         collapse: true,
@@ -317,6 +345,9 @@ pub(crate) async fn handle_prompt_cmd(
             "clipboardTool": copied_via,
             "prompt": prompt_text,
         });
+        if compact {
+            payload["compact"] = json!(true);
+        }
         if let Some(report) = configuration {
             payload["configuration"] = json!(report);
             if explicit_cfg.is_none() {
@@ -329,7 +360,7 @@ pub(crate) async fn handle_prompt_cmd(
                 });
             }
         }
-        print_json_ok(payload, &[]);
+        print_json_ok_compact(payload, &[], compact);
     } else if copy {
         match copied_via {
             Some(tool) => outln!("✓ Copied `{kind}` prompt to clipboard via {tool}."),

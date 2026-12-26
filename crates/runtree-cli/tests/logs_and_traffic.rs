@@ -1139,7 +1139,7 @@ services:
     );
     assert!(env_exp.get("secretDigest").is_none(), "{env_exp}");
 
-    // 9. Rolled-back run is accessible via `prompt debug --id <failed-id>`!
+    // 9. Rolled-back run is accessible via `prompt debug --id <failed-id>` (and `--compact` emits leaner single-line JSON)!
     let failed = cli_json(&repo, &state, &["start", "broken=fail"], 7);
     let failed_id = failed["error"]["details"]["id"]
         .as_str()
@@ -1152,6 +1152,53 @@ services:
             .unwrap_or("")
             .contains("BROKEN_LOG_LINE"),
         "prompt debug --id should include rolled-back logs: {debug_prompt}"
+    );
+    let compact_raw = runtree_cmd(&state)
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prompt",
+            "debug",
+            "--id",
+            &run_a_id,
+            "--compact",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_raw.status.success());
+    let compact_stdout = String::from_utf8_lossy(&compact_raw.stdout);
+    assert_eq!(compact_stdout.lines().count(), 1, "{compact_stdout}");
+    let compact_val: Value = serde_json::from_str(compact_stdout.trim()).unwrap();
+    assert_eq!(compact_val["compact"], true);
+    let full_active = cli_json(&repo, &state, &["prompt", "debug", "--id", &run_a_id], 0);
+    assert!(
+        compact_val["prompt"].as_str().unwrap().len()
+            < full_active["prompt"].as_str().unwrap().len(),
+        "compact debug prompt should be shorter than full debug prompt"
+    );
+
+    // 10. `runtree logs --help` surfaces cold-debug workflow pointers
+    let logs_help = runtree_cmd(&state)
+        .current_dir(&repo)
+        .args(["logs", "--help"])
+        .output()
+        .unwrap();
+    assert!(logs_help.status.success());
+    let logs_help_text = String::from_utf8_lossy(&logs_help.stdout);
+    assert!(
+        logs_help_text.contains("runtree logs --summary"),
+        "{logs_help_text}"
+    );
+    assert!(
+        logs_help_text.contains("runtree traffic --errors"),
+        "{logs_help_text}"
+    );
+    assert!(
+        logs_help_text.contains("runtree exec --capture-logs"),
+        "{logs_help_text}"
     );
 
     cli_json(&repo, &state, &["stop", "--all"], 0);
@@ -1327,6 +1374,28 @@ defaultPreset: dev
     assert_eq!(recs[0]["requestId"], boom_rid);
     assert_eq!(recs[0]["path"], "/boom?k=***REDACTED***&ok=1");
     assert!(!traffic.to_string().contains("proxy-secret-token-77"));
+
+    // 3b. `runtree traffic --errors --text` emits the `--request-id` correlation tip
+    let traffic_text_out = runtree_cmd(&state)
+        .current_dir(&repo)
+        .env_remove("RUNTREE_DAEMON_SOCKET")
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "traffic",
+            "--errors",
+            "--text",
+        ])
+        .output()
+        .unwrap();
+    assert!(traffic_text_out.status.success());
+    let traffic_text = String::from_utf8_lossy(&traffic_text_out.stdout);
+    assert!(
+        traffic_text.contains(&format!(
+            "# tip: correlate logs with `runtree logs --request-id {boom_rid} --text`"
+        )),
+        "{traffic_text}"
+    );
 
     // 4. `runtree logs --request-id <boom_rid>` correlates exact logged request ID
     let corr_boom = cli_json(

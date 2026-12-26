@@ -577,7 +577,15 @@ pub(crate) enum Commands {
     },
 
     /// Observe, filter, summarize, and checkpoint redacted service logs
-    #[command(subcommand_precedence_over_arg = true)]
+    #[command(
+        subcommand_precedence_over_arg = true,
+        after_help = "\
+Quick Workflows:
+  runtree logs --summary --text                          Service states, log rates, and proxy error summary
+  runtree traffic --errors --text                        Inspect failing proxy requests and X-Request-Id / traceId
+  runtree logs --request-id ID --text                    Correlate service logs around a proxy request ID
+  runtree exec --capture-logs all --settle 250ms -- CMD  Run a repro command and capture bounded logs"
+    )]
     Logs {
         #[command(subcommand)]
         action: Option<logs::LogsAction>,
@@ -913,6 +921,9 @@ pub(crate) enum Commands {
         /// Copy generated prompt directly to clipboard
         #[arg(short = 'c', long)]
         copy: bool,
+        /// Emit compact prompt context (smaller status and log window for `debug`) and minified JSON
+        #[arg(long)]
+        compact: bool,
     },
 
     /// Print the compact self-contained runtree reference (or JSON Schema with --schema)

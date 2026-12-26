@@ -365,6 +365,14 @@ pub fn print_traffic_query_text(resp: &runtree_protocol::TrafficQueryResponse) {
     for rec in &resp.records {
         outln!("{}", format_traffic_record_text(rec));
     }
+    if let Some(err_req_id) = resp
+        .records
+        .iter()
+        .find(|r| r.status >= 400 || r.upstream_error.is_some())
+        .and_then(|r| (!r.request_id.is_empty()).then_some(r.request_id.as_str()))
+    {
+        outln!("# tip: correlate logs with `runtree logs --request-id {err_req_id} --text`");
+    }
 }
 
 /// Write to stdout without panicking when a downstream pipe reader (`head`, `jq`, etc.) closes early.

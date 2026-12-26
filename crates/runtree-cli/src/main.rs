@@ -644,6 +644,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
             kind,
             service,
             copy,
+            compact,
         }) => {
             Box::pin(handle_prompt_cmd(
                 &ctx,
@@ -654,6 +655,7 @@ async fn run_cli_semantic(cli: Cli, g_env: Option<&str>) -> RuntreeResult<ExitCo
                 g_env,
                 g_id.as_deref(),
                 copy,
+                compact,
                 g_json,
             ))
             .await
