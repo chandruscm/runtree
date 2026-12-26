@@ -343,6 +343,27 @@ pub(crate) async fn handle_observe_cmd(
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if !plan.protected.is_empty() && loaded.machine.confirm_mode != ConfirmMode::AllowYes {
+                let subject = format!("Environment \"{env}\"");
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    false,
+                    is_tty_interactive(g_json),
+                    &subject,
+                    &plan.protected,
+                    "Inspect this selection in an interactive terminal or update machine `policy.confirmMode`.",
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        &format!("Inspect links in protected environment \"{env}\"?"),
+                        "Confirm open",
+                        &plan.protected,
+                        &subject,
+                    )?;
+                }
+            }
             let resolved =
                 resolve_service_context(&loaded.config, &ctx.repo_root, wt, &env, false, true)
                     .await?;
@@ -503,6 +524,27 @@ pub(crate) async fn handle_observe_cmd(
             let env = g_env
                 .map(str::to_string)
                 .unwrap_or_else(|| get_default_env_name(&loaded.config));
+            let plan = runtree_core::composition::catalog(&loaded.config).resolve(&env)?;
+            if !plan.protected.is_empty() && loaded.machine.confirm_mode != ConfirmMode::AllowYes {
+                let subject = format!("Environment \"{env}\"");
+                let decision = enforce_confirmation_policy(
+                    loaded.machine.confirm_mode,
+                    loaded.machine.confirm_mode_source.as_deref(),
+                    false,
+                    is_tty_interactive(g_json),
+                    &subject,
+                    &plan.protected,
+                    "Inspect this selection in an interactive terminal or update machine `policy.confirmMode`.",
+                )?;
+                if decision == ConfirmationDecision::PromptInteractive {
+                    prompt_cli_confirmation(
+                        &format!("Resolve URLs in protected environment \"{env}\"?"),
+                        "Confirm url",
+                        &plan.protected,
+                        &subject,
+                    )?;
+                }
+            }
             let resolved =
                 resolve_service_context(&loaded.config, &ctx.repo_root, wt, &env, false, true)
                     .await?;

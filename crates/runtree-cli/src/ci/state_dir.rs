@@ -66,7 +66,19 @@ impl EphemeralStateDir {
             }
             match DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => {
-                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                    if let Err(e) =
+                        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
+                    {
+                        let _ = fs::remove_dir(&candidate);
+                        return Err(RuntreeError::new(
+                            "EPHEMERAL_STATE_DIR_FAILED",
+                            format!(
+                                "Failed securing ephemeral state directory {}: {e}",
+                                candidate.display()
+                            ),
+                            ExitCode::GeneralError,
+                        ));
+                    }
                     return Ok(Self { path: candidate });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

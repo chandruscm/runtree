@@ -3257,6 +3257,8 @@ services:
         vec!["env", "app", "--select", "app=prod", "--yes"],
         vec!["verify", "--select", "app=prod", "--yes"],
         vec!["logs", "app", "--select", "app=prod", "--yes"],
+        vec!["open", "--list", "--select", "app=prod"],
+        vec!["url", "--select", "app=prod"],
     ] {
         let denied = run_cmd(&args, 4);
         assert_eq!(
