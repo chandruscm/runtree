@@ -183,16 +183,16 @@ Run `runtree docs` (or `runtree docs --section list` / `runtree docs --schema li
 | `runtree restart [SERVICES...]` | Re-evaluate preparation and restart a run or named managed services (`--compact`, `--no-wait`, `--no-tls`, `--refresh-env`) |
 | `runtree wait [--timeout DUR]` | Block until in-flight watch tasks finish and managed services settle (`--compact`) |
 | `runtree status` | Inspect active or retained runs, ports, routes, telemetry, readiness, staleness and `lastVerify` (`--active`, `--all-repos`, `--compact`, `--routes`, `--logs N`) |
-| `runtree verify [--check ID]` | Run configured post-start `verify:` checks or retry one exact check (`--compact`) |
-| `runtree logs [SERVICES...] [-f]` | Observe, filter, summarize, and checkpoint redacted service logs (`--summary`, `--after`, `--since-mark`, `--request-id`, `--grep`, `--exclude`, `--plain`) |
+| `runtree verify [--check ID]` | Run configured post-start `verify:` checks or retry one exact check (`--compact`, `--yes`) |
+| `runtree logs [SERVICES...] [-f]` | Observe, filter, summarize, and checkpoint redacted service logs (`--summary`, `--after`, `--since-mark`, `--request-id`, `--grep`, `--exclude`, `--plain`, `--yes`) |
 | `runtree traffic [SERVICE]` | Inspect or stream reverse-proxy HTTP traffic, errors, and request IDs (`--errors`, `--status`, `--request-id`, `-f`) |
 | `runtree run [TASK]` | Run a one-shot task defined under `tasks:` (`--dry-run`, `--set KEY=VAL`, `--yes`) |
 | `runtree exec [-s SVC] -- <CMD...>` | Run an ad-hoc command in a service or worktree environment (`--capture-logs`, `--settle`, `--only-stderr`, `--cwd`, `--shell`, `--set`, `--configured`, `--dry-run`, `--timeout`) |
 | `runtree attach [SERVICE]` | Focus a service pane in the TUI or attach via direct raw PTY (`--raw`, `--pane`) |
-| `runtree shell [SERVICE]` | Open an interactive `$SHELL` in a service directory with resolved environment variables (`--configured`) |
+| `runtree shell [SERVICE]` | Open an interactive `$SHELL` in a service directory with resolved environment variables (`--configured`, `--yes`) |
 | `runtree url [TARGET]` | Print a live resolved service or link URL (bare stdout for scripts, or `--json`) |
 | `runtree open [LINK]` | Open a configured URL or native link (`--list`) |
-| `runtree env [SERVICE]` | Inspect redacted environment variables or trace one key (`--explain KEY`, `--configured`, `--format`, `--reveal`, `--refresh-env`) |
+| `runtree env [SERVICE]` | Inspect redacted environment variables or trace one key (`--explain KEY`, `--configured`, `--format`, `--reveal`, `--yes`, `--refresh-env`) |
 | `runtree init` | Set up a project or manage existing files (`--personal`, `--mode`, `--from-repo`, `--dry-run`, `--agents`, `--agents-only`, `--agent-dir`, `--copy-prompt`) |
 | `runtree wt list \| setup \| new \| rm \| gc` | Manage Git worktrees, prepare missing files (`--from-example`, `--dry-run`), check disk usage (`--disk`), or prune stale worktrees |
 | `runtree doctor [--services]` | Check configuration, runtime capabilities (PTY, socket fallback, CA bundle), prerequisites and executables (`--select SVC=ENV`, `-p PRESET`, `--compact`) |
