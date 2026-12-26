@@ -310,6 +310,7 @@ impl Workers {
         spec: &TaskSubscription,
         reconcile: bool,
     ) -> RuntreeResult<bool> {
+        validate_subscription_interval(spec)?;
         let Some(worker) = self.map.get(&spec.task.lock_key) else {
             return Ok(true);
         };
@@ -642,78 +643,88 @@ fn build_ignore_rule(base_dir: &Path, raw_pat: &str, negated: bool) -> Option<Ig
     })
 }
 
+const MAX_GLOB_PATTERN_CHARS: usize = 512;
+const MAX_GLOB_TEXT_CHARS: usize = 4096;
+const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
+const MAX_GITIGNORE_RULES: usize = 10_000;
+
+/// Iterative O(|P| * |T|) glob matcher supporting `*` (non-`/`), `**` (including `**/`), and `?`
+/// (non-`/`), using O(|T|) scratch memory and bounded lengths to prevent CPU/RAM DoS.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let cols = t.len() + 1;
-    let mut memo = vec![None; (p.len() + 1) * cols];
-    glob_match_dp(&p, &t, 0, 0, cols, &mut memo)
-}
-
-fn glob_match_dp(
-    p: &[char],
-    t: &[char],
-    pi: usize,
-    ti: usize,
-    cols: usize,
-    memo: &mut [Option<bool>],
-) -> bool {
-    let idx = pi * cols + ti;
-    if let Some(cached) = memo[idx] {
-        return cached;
+    if p.len() > MAX_GLOB_PATTERN_CHARS || t.len() > MAX_GLOB_TEXT_CHARS {
+        return false;
     }
-    let res = if pi == p.len() {
-        ti == t.len()
-    } else if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
-        let mut next = pi + 2;
-        while next < p.len() && p[next] == '*' {
-            next += 1;
-        }
-        if next < p.len() && p[next] == '/' {
-            let after = next + 1;
-            let mut matched = glob_match_dp(p, t, after, ti, cols, memo);
-            if !matched {
-                for k in ti..t.len() {
-                    if t[k] == '/' && glob_match_dp(p, t, after, k + 1, cols, memo) {
-                        matched = true;
-                        break;
+    let tlen = t.len();
+    let mut cur = vec![false; tlen + 1];
+    let mut next = vec![false; tlen + 1];
+    cur[0] = true;
+
+    let mut pi = 0usize;
+    while pi < p.len() {
+        next.fill(false);
+        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+            let mut after_stars = pi + 2;
+            while after_stars < p.len() && p[after_stars] == '*' {
+                after_stars += 1;
+            }
+            if after_stars < p.len() && p[after_stars] == '/' {
+                // `**/` matches zero or more path segments ending at `/`.
+                let mut seen = false;
+                for k in 0..=tlen {
+                    if cur[k] {
+                        seen = true;
+                        next[k] = true;
+                    }
+                    if seen && k > 0 && t[k - 1] == '/' {
+                        next[k] = true;
                     }
                 }
+                pi = after_stars + 1;
+            } else {
+                // `**` matches any sequence of characters (including `/`).
+                let mut seen = false;
+                for k in 0..=tlen {
+                    if cur[k] {
+                        seen = true;
+                    }
+                    if seen {
+                        next[k] = true;
+                    }
+                }
+                pi = after_stars;
             }
-            matched
-        } else if next == p.len() {
-            true
-        } else {
-            let mut matched = false;
-            for k in ti..=t.len() {
-                if glob_match_dp(p, t, next, k, cols, memo) {
-                    matched = true;
-                    break;
+        } else if p[pi] == '*' {
+            // `*` matches zero or more non-`/` characters.
+            let mut active = false;
+            for k in 0..=tlen {
+                if k > 0 && t[k - 1] == '/' {
+                    active = false;
+                }
+                if cur[k] {
+                    active = true;
+                }
+                if active {
+                    next[k] = true;
                 }
             }
-            matched
-        }
-    } else if p[pi] == '*' {
-        let mut matched = false;
-        for k in ti..=t.len() {
-            if glob_match_dp(p, t, pi + 1, k, cols, memo) {
-                matched = true;
-                break;
+            pi += 1;
+        } else {
+            let pc = p[pi];
+            for k in 0..tlen {
+                if cur[k] && ((pc == '?' && t[k] != '/') || pc == t[k]) {
+                    next[k + 1] = true;
+                }
             }
-            if k < t.len() && t[k] == '/' {
-                break;
-            }
+            pi += 1;
         }
-        matched
-    } else if ti == t.len() {
-        false
-    } else if (p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti] {
-        glob_match_dp(p, t, pi + 1, ti + 1, cols, memo)
-    } else {
-        false
-    };
-    memo[idx] = Some(res);
-    res
+        std::mem::swap(&mut cur, &mut next);
+        if !cur.iter().any(|&b| b) {
+            return false;
+        }
+    }
+    cur[tlen]
 }
 
 impl IgnoreRule {
@@ -815,15 +826,33 @@ impl WatchIgnoreMatcher {
     }
 
     fn load_dir_gitignore(&mut self, dir: &Path) {
+        use std::io::Read;
+
         if !self.loaded_gitignore_dirs.insert(dir.to_path_buf()) {
             return;
         }
+        if self.gitignore_rules.len() >= MAX_GITIGNORE_RULES {
+            return;
+        }
         let gi = dir.join(".gitignore");
-        if let Ok(content) = std::fs::read_to_string(&gi) {
-            for line in content.lines() {
-                if let Some(rule) = parse_ignore_pattern(dir, line) {
-                    self.gitignore_rules.push(rule);
-                }
+        let Ok(file) = std::fs::File::open(&gi) else {
+            return;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_GITIGNORE_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return;
+        }
+        let content = String::from_utf8_lossy(&buf);
+        for line in content.lines() {
+            if self.gitignore_rules.len() >= MAX_GITIGNORE_RULES {
+                break;
+            }
+            if let Some(rule) = parse_ignore_pattern(dir, line) {
+                self.gitignore_rules.push(rule);
             }
         }
     }
@@ -1054,6 +1083,22 @@ fn subscribe(
     Ok(Some(watcher))
 }
 
+const MAX_TRIGGER_INTERVAL_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+fn validate_subscription_interval(spec: &TaskSubscription) -> RuntreeResult<()> {
+    if spec.interval_ms == Some(0) {
+        return Err(RuntreeError::new(
+            "CONFIG_INVALID",
+            format!(
+                "Task \"{}\" interval must be greater than 0ms",
+                spec.task.id
+            ),
+            ExitCode::InvalidArgs,
+        ));
+    }
+    Ok(())
+}
+
 async fn drive(
     spec: Arc<TaskSubscription>,
     events: Arc<Events>,
@@ -1064,8 +1109,12 @@ async fn drive(
     settled_tx: tokio::sync::watch::Sender<u64>,
 ) {
     let mut interval = spec.interval_ms.map(|ms| {
-        let duration = Duration::from_millis(ms);
-        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + duration, duration);
+        let clamped = ms.clamp(1, MAX_TRIGGER_INTERVAL_MS);
+        let duration = Duration::from_millis(clamped);
+        let start = tokio::time::Instant::now()
+            .checked_add(duration)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut timer = tokio::time::interval_at(start, duration);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer
     });
@@ -1370,5 +1419,28 @@ mod tests {
             "leaked renamed secret in watched task failure: {serialized}"
         );
         assert!(serialized.contains("***REDACTED***"), "{serialized}");
+    }
+
+    #[test]
+    fn zero_interval_subscription_is_rejected() {
+        let mut spec = sample_spec("/usr/bin", None);
+        spec.interval_ms = Some(0);
+        let workers = Workers::default();
+        let err = workers.check("run-a", &spec, false).unwrap_err();
+        assert_eq!(err.code, "CONFIG_INVALID");
+    }
+
+    #[test]
+    fn glob_match_handles_standard_and_pathological_patterns_linearly() {
+        assert!(glob_match("src/**/mod.rs", "src/a/b/c/mod.rs"));
+        assert!(glob_match("*.log", "error.log"));
+        assert!(!glob_match("*.log", "error.txt"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "a/c"));
+
+        // Pathological backtracking input that would explode an exponential recursive matcher.
+        let pattern = "**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**a";
+        let text = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert!(!glob_match(pattern, text));
     }
 }

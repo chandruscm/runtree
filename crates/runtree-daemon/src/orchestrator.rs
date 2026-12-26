@@ -648,10 +648,11 @@ pub async fn prepare_with_progress(
         if let Some(client) = &mut client {
             crate::triggers::preflight(client, &run_id, config, &task, launching).await?;
         }
-        let result = evaluate_locked(&prepared.locks[&task.lock_key], &task, false, |status| {
-            progress(id, status)
-        })
-        .await
+        let result = if let Some(guard) = prepared.locks.get(&task.lock_key) {
+            evaluate_locked(guard, &task, false, |status| progress(id, status)).await
+        } else {
+            evaluate_task(&task, false, |status| progress(id, status)).await
+        }
         .map_err(|error| {
             error
                 .with_detail("trigger", "prepare".into())
@@ -676,7 +677,8 @@ pub async fn prepare_task_ids_with_progress(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, "__prepare_all__");
+    const PREPARE_ALL_SELECTION: &str = "";
+    let run_id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, PREPARE_ALL_SELECTION);
     let mut keys = BTreeSet::new();
     for &id in ids {
         let task_cfg = config.tasks.get(id).ok_or_else(|| {
@@ -703,9 +705,13 @@ pub async fn prepare_task_ids_with_progress(
     // Check the whole batch before the first mutation.
     if let Some(client) = &mut client {
         for &id in ids {
-            if let Ok(task) =
-                runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, "", id)
-            {
+            if let Ok(task) = runtree_core::resolver::resolve_preparation(
+                config,
+                &ctx.repo_root,
+                wt,
+                PREPARE_ALL_SELECTION,
+                id,
+            ) {
                 crate::triggers::preflight(client, &run_id, config, &task, false).await?;
             }
         }
@@ -723,14 +729,21 @@ pub async fn prepare_task_ids_with_progress(
     }
     let mut results = Vec::with_capacity(ids.len());
     for &id in ids {
-        let task = runtree_core::resolver::resolve_preparation(config, &ctx.repo_root, wt, "", id)?;
+        let task = runtree_core::resolver::resolve_preparation(
+            config,
+            &ctx.repo_root,
+            wt,
+            PREPARE_ALL_SELECTION,
+            id,
+        )?;
         if let Some(client) = &mut client {
             crate::triggers::preflight(client, &run_id, config, &task, false).await?;
         }
-        let result = evaluate_locked(&locks[&task.lock_key], &task, false, |status| {
-            progress(id, status)
-        })
-        .await
+        let result = if let Some(guard) = locks.get(&task.lock_key) {
+            evaluate_locked(guard, &task, false, |status| progress(id, status)).await
+        } else {
+            evaluate_task(&task, false, |status| progress(id, status)).await
+        }
         .map_err(|error| {
             error
                 .with_detail("trigger", "prepare".into())
@@ -2027,6 +2040,8 @@ async fn start_prepared(
             } else {
                 (client, None)
             };
+            // Release held task flocks before rollback runs teardown hooks that may share a task.
+            drop(prepared.locks);
             batch
                 .rollback(
                     &mut rollback_client,
@@ -2272,7 +2287,8 @@ pub async fn restart_service_or_deployment_with_options(
                 ));
             }
         }
-        let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
+        let mut prepared =
+            prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
         let dep_lock = deployment_key(&initial, ServiceScope::Run).lock_key();
         let silent = runtree_core::worktrees::ProgressSink::default();
         acquire_op_lock_with_notice(
@@ -2284,6 +2300,19 @@ pub async fn restart_service_or_deployment_with_options(
         )
         .await?;
         let previous = check_ownership(&mut client, &initial).await?;
+        let pending_start = if previous.is_none() {
+            let pending_rec = initial.run_record();
+            let pending_key = pending_rec.key.clone();
+            match client.begin_start(pending_rec).await {
+                Ok(tok) => Some((pending_key, tok)),
+                Err(e) => {
+                    let _ = client.release_op_lock(&dep_lock).await;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         // Hold the repository lock from snapshot through replacement, including
         // when a local restart consumes a shared endpoint.
         let shared_lock = if initial
@@ -2292,8 +2321,21 @@ pub async fn restart_service_or_deployment_with_options(
             .any(|s| s.scope != ServiceScope::Run)
         {
             let key = deployment_key(&initial, ServiceScope::Repository).operation_lock();
-            acquire_op_lock_with_notice(&mut client, &key, "restart", START_LOCK_WAIT_MS, &silent)
-                .await?;
+            if let Err(e) = acquire_op_lock_with_notice(
+                &mut client,
+                &key,
+                "restart",
+                START_LOCK_WAIT_MS,
+                &silent,
+            )
+            .await
+            {
+                if let Some((ref pk, tok)) = pending_start {
+                    let _ = client.forget_pending_start(pk.clone(), tok).await;
+                }
+                let _ = client.release_op_lock(&dep_lock).await;
+                return Err(e);
+            }
             Some(key)
         } else {
             None
@@ -2499,7 +2541,7 @@ pub async fn restart_service_or_deployment_with_options(
                 .call(RpcMethod::RecordRun {
                     run: record.clone(),
                     subscriptions,
-                    start_token: None,
+                    start_token: pending_start.as_ref().map(|(_, tok)| *tok),
                     is_restart: true,
                 })
                 .await?;
@@ -2507,6 +2549,8 @@ pub async fn restart_service_or_deployment_with_options(
         }
         .await;
         if let Err(error) = launch {
+            // Release held task flocks before rollback runs teardown hooks that may share a task.
+            prepared.locks.clear();
             // Preserve the active run's timeline/marks when rolling back a failed partial restart.
             let archive_whole_run = previous.is_none();
             batch
@@ -2517,6 +2561,9 @@ pub async fn restart_service_or_deployment_with_options(
                     archive_whole_run,
                 )
                 .await;
+            if let Some((pk, tok)) = pending_start {
+                let _ = client.forget_pending_start(pk, tok).await;
+            }
             if let Some(mut prev_rec) = previous {
                 for id in &wanted {
                     prev_rec.startup_readiness.remove(*id);
@@ -2559,7 +2606,7 @@ pub async fn restart_service_or_deployment_with_options(
         });
     }
 
-    let prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
+    let mut prepared = prepare_with_progress(ctx, config, worktree, &plan, true, |_, _| {}).await?;
     let (env_command_values, missing_env_commands) = resolve_env_commands_for_config(
         config,
         &ctx.repo_root,
@@ -2603,6 +2650,8 @@ pub async fn restart_service_or_deployment_with_options(
             )
             .await?;
         }
+        // Release held prepare task flocks before `stop_locked` runs teardown hooks that may share a task.
+        prepared.locks.clear();
         crate::stop::stop_locked(&mut client, record, &StopOptions::default()).await?;
     }
 

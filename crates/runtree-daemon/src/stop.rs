@@ -75,6 +75,13 @@ pub async fn stop_deployment_bounded(
 }
 
 const CANCEL_WAIT_LOCK_MS: u64 = 10_000;
+const MAX_STOP_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+fn bounded_deadline_ms(ms: u64) -> Instant {
+    Instant::now()
+        .checked_add(Duration::from_millis(ms.min(MAX_STOP_TIMEOUT_MS)))
+        .unwrap_or_else(Instant::now)
+}
 
 async fn cancel_pending_start(
     client: &mut DaemonClient,
@@ -82,7 +89,7 @@ async fn cancel_pending_start(
     opts: &StopOptions,
     timeout_override_ms: Option<u64>,
 ) -> RuntreeResult<StopDeploymentResult> {
-    let deadline = timeout_override_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_override_ms.map(bounded_deadline_ms);
     let cancel_lock_wait_ms = deadline
         .map(|dl| {
             let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
@@ -461,8 +468,7 @@ pub(crate) async fn stop_locked_with_timeout(
     let panes = client.list_panes().await?;
     let mut actions = Vec::new();
     let mut cleaned_panes = 0;
-    let deadline =
-        timeout_override_ms.map(|total_ms| Instant::now() + Duration::from_millis(total_ms));
+    let deadline = timeout_override_ms.map(bounded_deadline_ms);
     let total_waves = waves.len();
     for (wave_idx, wave) in waves.into_iter().enumerate() {
         let remaining_waves = total_waves.saturating_sub(wave_idx).max(1);
@@ -600,7 +606,7 @@ pub async fn stop_all_deployments_bounded(
         return Ok(vec![]);
     };
     client.ensure_compatible().await?;
-    let deadline = timeout_override_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_override_ms.map(bounded_deadline_ms);
     let matching_runs: Vec<(RunRecord, StopOptions)> = client
         .ping()
         .await?
