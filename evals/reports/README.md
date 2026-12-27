@@ -190,3 +190,7 @@ The reviewed Mosquitto setup can still supply the YAML for new replays.
 | 2026-12-27 | qdrant | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 671.423 | 451.9538 | — | 4/4 | 11/12 | pass | [053a10d1](2026-12-27_qdrant_codex-cloud-gpt-6-1-terra-053a10d1.md) | — |
 | 2026-12-27 | plausible | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 909.351 | — | — | 2/4 | — | blocked | [70cef276](2026-12-27_plausible_codex-cloud-gpt-6-1-terra-70cef276.md) | — |
 | 2026-12-27 | polar | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 240.856 | — | — | 2/4 | 5/12 | fail | [76cbfdf3](2026-12-27_polar_codex-cloud-gpt-6-1-terra-76cbfdf3.md) | — |
+| 2026-12-27 | langfuse | 4 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 278.883 | — | — | 2/4 | — | blocked | [ddf11f8b](2026-12-27_langfuse_codex-cloud-gpt-6-1-terra-ddf11f8b.md) | — |
+| 2026-12-27 | librechat | 4 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 560.365 | 49.4316 | — | 3/4 | — | blocked | [8f7d358f](2026-12-27_librechat_codex-cloud-gpt-6-1-terra-8f7d358f.md) | — |
+| 2026-12-27 | immich | 4 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 1076.829 | — | — | 2/4 | — | blocked | [321b7f15](2026-12-27_immich_codex-cloud-gpt-6-1-terra-321b7f15.md) | — |
+| 2026-12-27 | opentelemetry-demo | 4 | fresh | — | `7308047` | — | — | — | 1/4 | — | blocked | [28a46e91](2026-12-27_opentelemetry-demo_codex-cloud-preflight-28a46e91.md) | — |
