@@ -298,7 +298,16 @@ pub(crate) async fn handle_prepare_cmd(
         (None, ids)
     } else {
         let catalog = runtree_core::composition::catalog(&loaded.config);
-        let request = target::composition_request(&catalog, g_env, services, select)?;
+        let request = target::composition_request_with_hint(
+            &catalog,
+            g_env,
+            services,
+            select,
+            Some(runtree_core::composition::PresetHint::Flag {
+                command: "runtree prepare",
+                suffix: if dry_run { "--dry-run" } else { "" },
+            }),
+        )?;
         let plan = catalog.compose(&request)?;
         if !dry_run && !plan.protected.is_empty() {
             let selection = plan.key().replace(',', " ");
@@ -663,7 +672,16 @@ pub(crate) async fn handle_start_cmd(
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
             let supplied = g_env.is_some() || !services.is_empty() || !select.is_empty();
-            let request = target::composition_request(&catalog, g_env, services, select)?;
+            let request = target::composition_request_with_hint(
+                &catalog,
+                g_env,
+                services,
+                select,
+                Some(runtree_core::composition::PresetHint::Flag {
+                    command: "runtree start",
+                    suffix: if dry_run { "--dry-run" } else { "" },
+                }),
+            )?;
             let prefix = commands.for_worktree(wt_path);
             let launch_flags = || {
                 let mut flags = String::new();

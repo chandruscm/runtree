@@ -39,7 +39,16 @@ pub(crate) async fn handle_explain_cmd(
         } => {
             let loaded = load_config(wt_path, repo_root, g_cfg)?;
             let catalog = runtree_core::composition::catalog(&loaded.config);
-            let request = target::composition_request(&catalog, g_env, services, select)?;
+            let request = target::composition_request_with_hint(
+                &catalog,
+                g_env,
+                services,
+                select,
+                Some(runtree_core::composition::PresetHint::Flag {
+                    command: "runtree explain",
+                    suffix: "",
+                }),
+            )?;
             let plan = catalog.compose(&request)?;
             let id = runtree_core::composition::run_id(&ctx.repo_root, &wt.path, &plan.key());
             let runtime_tls_override =
@@ -355,13 +364,17 @@ pub(crate) async fn handle_inspect_cmd(
                     let catalog = runtree_core::composition::catalog(&loaded.config);
                     let build_req = |pairs: Vec<String>,
                                      preset: Option<String>,
-                                     side: &str|
+                                     side: &str,
+                                     preset_flag: &str|
                      -> RuntreeResult<runtree_core::composition::Request> {
                         if let Some(name) = preset {
                             Ok(runtree_core::composition::Request::Preset(name))
                         } else if !pairs.is_empty() {
-                            runtree_core::composition::Request::explicit(
+                            catalog.explicit_request(
                                 pairs.iter().map(String::as_str),
+                                Some(runtree_core::composition::PresetHint::DiffSide {
+                                    flag: preset_flag,
+                                }),
                             )
                         } else {
                             Err(RuntreeError::new(
@@ -370,12 +383,12 @@ pub(crate) async fn handle_inspect_cmd(
                                 ExitCode::InvalidArgs,
                             )
                             .with_hint(
-                                "Specify both sides: `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> --text` (or `--preset-left` / `--preset-right`).",
+                                "Specify both sides with space-separated pairs: `runtree inspect diff api=local --vs api=local db=local --text` (or `--preset-left` / `--preset-right`).",
                             ))
                         }
                     };
-                    let left_req = build_req(left, preset_left, "left")?;
-                    let right_req = build_req(right, preset_right, "right")?;
+                    let left_req = build_req(left, preset_left, "left", "--preset-left")?;
+                    let right_req = build_req(right, preset_right, "right", "--preset-right")?;
                     let left_plan = catalog.compose(&left_req)?;
                     let right_plan = catalog.compose(&right_req)?;
 

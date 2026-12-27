@@ -32,6 +32,60 @@ pub enum Request {
     Explicit(Selections),
 }
 
+/// Context-specific flag syntax suggested when a single positional/select token
+/// matches a configured preset name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetHint<'a> {
+    /// Suggest `<command> -p <name>[ <suffix>]` (for example `runtree start -p dev --dry-run`).
+    Flag { command: &'a str, suffix: &'a str },
+    /// Suggest `-p <name>` instead of `--select <name>`.
+    ReplaceSelect,
+    /// Suggest `--preset-left <name>` or `--preset-right <name>` for `inspect diff`.
+    DiffSide { flag: &'a str },
+}
+
+impl<'a> Catalog<'a> {
+    /// Parses explicit `service=environment` pairs, enriching `INVALID_SELECTION`
+    /// with a working preset command when a single bare token exactly matches a
+    /// configured preset name.
+    pub fn explicit_request<'b>(
+        &self,
+        args: impl IntoIterator<Item = &'b str>,
+        preset_hint: Option<PresetHint<'_>>,
+    ) -> RuntreeResult<Request> {
+        let items: Vec<&'b str> = args.into_iter().collect();
+        if let [single] = items.as_slice()
+            && !single.contains('=')
+            && self.presets.contains_key(*single)
+        {
+            let hint = match preset_hint {
+                Some(PresetHint::Flag { command, suffix }) if !suffix.is_empty() => format!(
+                    "`{single}` is a configured preset. Run `{command} -p {single} {suffix}`, or specify explicit `service=environment` pairs."
+                ),
+                Some(PresetHint::Flag { command, .. }) => format!(
+                    "`{single}` is a configured preset. Run `{command} -p {single}`, or specify explicit `service=environment` pairs."
+                ),
+                Some(PresetHint::ReplaceSelect) => format!(
+                    "`{single}` is a configured preset. Pass `-p {single}` instead of `--select {single}`, or specify explicit `service=environment` pairs."
+                ),
+                Some(PresetHint::DiffSide { flag }) => format!(
+                    "`{single}` is a configured preset. Pass `{flag} {single}` instead of a positional name, or specify explicit `service=environment` pairs."
+                ),
+                None => format!(
+                    "`{single}` is a configured preset. Pass `-p {single}`, or specify explicit `service=environment` pairs."
+                ),
+            };
+            return Err(invalid(
+                "INVALID_SELECTION",
+                format!("Expected service=environment, got `{single}`"),
+            )
+            .with_detail("matchedPreset", Value::String((*single).into()))
+            .with_hint(hint));
+        }
+        Request::explicit(items)
+    }
+}
+
 impl Request {
     pub fn explicit<'a>(args: impl IntoIterator<Item = &'a str>) -> RuntreeResult<Self> {
         Self::parse_pairs(args).map(Self::Explicit)
@@ -2841,6 +2895,144 @@ services:
         assert!(
             bare_hint.contains("Specify each choice as service=environment"),
             "unexpected bare hint: {bare_hint}"
+        );
+    }
+
+    #[test]
+    fn explicit_request_suggests_working_preset_command_on_exact_match_only() {
+        let cfg: runtree_protocol::RuntreeConfig = serde_yaml_ng::from_str(
+            r#"
+version: 1
+project: preset-hint
+presets:
+  dev: { api: local, db: local }
+  server: { server: local }
+services:
+  api:
+    environments:
+      local: { command: ./api }
+  db:
+    environments:
+      local: { command: ./db }
+  server:
+    environments:
+      local: { command: ./server }
+"#,
+        )
+        .unwrap();
+        let cat = catalog(&cfg);
+
+        // Exact preset match on `start --dry-run` suggests `runtree start -p dev --dry-run`.
+        let err = cat
+            .explicit_request(
+                ["dev"],
+                Some(PresetHint::Flag {
+                    command: "runtree start",
+                    suffix: "--dry-run",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_SELECTION");
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("matchedPreset")),
+            Some(&Value::String("dev".into()))
+        );
+        let hint = err.hint.unwrap_or_default();
+        assert!(
+            hint.contains("runtree start -p dev --dry-run"),
+            "expected dry-run preset hint: {hint}"
+        );
+
+        // Preset sharing a service name (`server`) still suggests `-p server` plus explicit pairs.
+        let shared_name_err = cat
+            .explicit_request(
+                ["server"],
+                Some(PresetHint::Flag {
+                    command: "runtree start",
+                    suffix: "",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(shared_name_err.code, "INVALID_SELECTION");
+        let shared_hint = shared_name_err.hint.unwrap_or_default();
+        assert!(
+            shared_hint.contains("runtree start -p server")
+                && shared_hint.contains("service=environment"),
+            "expected preset + explicit pair hint: {shared_hint}"
+        );
+
+        // `--select dev` suggests `-p dev`.
+        let select_err = cat
+            .explicit_request(["dev"], Some(PresetHint::ReplaceSelect))
+            .unwrap_err();
+        assert!(
+            select_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("Pass `-p dev` instead of `--select dev`")
+        );
+
+        // `inspect diff` side suggests `--preset-left` / `--preset-right`.
+        let diff_err = cat
+            .explicit_request(
+                ["dev"],
+                Some(PresetHint::DiffSide {
+                    flag: "--preset-left",
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            diff_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("--preset-left dev")
+        );
+
+        // Unknown bare token keeps generic explicit-pair advice with no matchedPreset detail.
+        let unknown_err = cat
+            .explicit_request(
+                ["unknown"],
+                Some(PresetHint::Flag {
+                    command: "runtree start",
+                    suffix: "",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(unknown_err.code, "INVALID_SELECTION");
+        assert!(
+            unknown_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("matchedPreset"))
+                .is_none()
+        );
+        assert!(
+            unknown_err
+                .hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("Specify each choice as service=environment")
+        );
+
+        // Multi-argument input containing a preset name is NOT treated as a single positional preset.
+        let multi_err = cat
+            .explicit_request(
+                ["dev", "api=local"],
+                Some(PresetHint::Flag {
+                    command: "runtree start",
+                    suffix: "",
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(multi_err.code, "INVALID_SELECTION");
+        assert!(
+            multi_err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("matchedPreset"))
+                .is_none()
         );
     }
 

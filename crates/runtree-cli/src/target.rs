@@ -1,5 +1,8 @@
 use crate::{Cli, Commands};
-use runtree_core::{composition::Request, worktrees::discover_repo_context};
+use runtree_core::{
+    composition::{PresetHint, Request},
+    worktrees::discover_repo_context,
+};
 use runtree_daemon::client::DaemonClient;
 use runtree_protocol::{
     ExitCode, RepoContext, RunRecord, RuntreeError, RuntreeResult, WorktreeInfo,
@@ -43,17 +46,18 @@ pub async fn pane_run(
     )
 }
 
-pub fn composition_request(
+pub fn composition_request_with_hint(
     catalog: &runtree_core::composition::Catalog<'_>,
     preset: Option<&str>,
     mut services: Vec<String>,
     flags: Vec<String>,
+    preset_hint: Option<PresetHint<'_>>,
 ) -> RuntreeResult<Request> {
     services.extend(flags);
     match preset {
         Some(name) => Ok(Request::Preset(name.to_owned())),
         None if services.is_empty() => Ok(catalog.default_request()),
-        None => Request::explicit(services.iter().map(String::as_str)),
+        None => catalog.explicit_request(services.iter().map(String::as_str), preset_hint),
     }
 }
 
@@ -222,8 +226,12 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             ctx.repo_root.as_ref(),
             cli.config.as_deref(),
         )?;
-        let request = Request::explicit(args.select.iter().map(String::as_str))?;
-        let plan = runtree_core::composition::catalog(&loaded.config).compose(&request)?;
+        let catalog = runtree_core::composition::catalog(&loaded.config);
+        let request = catalog.explicit_request(
+            args.select.iter().map(String::as_str),
+            Some(PresetHint::ReplaceSelect),
+        )?;
+        let plan = catalog.compose(&request)?;
         return Ok(Some(plan.key()));
     }
     let services: &[String] = match &cli.command {

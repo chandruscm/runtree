@@ -465,11 +465,15 @@ async fn run_ephemeral_ci_inner(
     let repo_root = PathBuf::from(&ctx.repo_root);
     let loaded = load_config(&wt_path, &repo_root, opts.config_path.as_deref())?;
     let catalog = runtree_core::composition::catalog(&loaded.config);
-    let request = crate::target::composition_request(
+    let request = crate::target::composition_request_with_hint(
         &catalog,
         opts.preset.as_deref(),
         Vec::new(),
         opts.explicit_selections.clone(),
+        Some(runtree_core::composition::PresetHint::Flag {
+            command: "runtree ci",
+            suffix: "",
+        }),
     )?;
     let plan = catalog.compose(&request)?;
     let env_key = plan.key();

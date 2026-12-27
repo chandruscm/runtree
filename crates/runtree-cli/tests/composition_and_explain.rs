@@ -2781,3 +2781,103 @@ services:
         assert!(!dumped.contains(canary), "leaked {canary} in {dumped}");
     }
 }
+
+#[test]
+fn positional_preset_match_suggests_working_preset_flag_across_commands() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: preset-cli-hint
+presets:
+  dev: { api: local, db: local }
+  prod: { api: hosted, db: hosted }
+services:
+  api:
+    environments:
+      local: { command: ./api }
+      hosted: { url: "https://api.example.test" }
+  db:
+    environments:
+      local: { command: ./db }
+      hosted: { url: "https://db.example.test" }
+"#,
+    )
+    .unwrap();
+
+    // 1. `start dev --dry-run` suggests `runtree start -p dev --dry-run`; `start -p dev --dry-run` succeeds.
+    let start_pos = cli_json(&repo, &state, &["start", "dev", "--dry-run"], 2);
+    assert_eq!(start_pos["error"]["code"], "INVALID_SELECTION");
+    assert_eq!(start_pos["error"]["details"]["matchedPreset"], "dev");
+    let start_hint = start_pos["error"]["hint"].as_str().unwrap_or("");
+    assert!(
+        start_hint.contains("runtree start -p dev --dry-run"),
+        "unexpected start hint: {start_hint}"
+    );
+    let start_ok = cli_json(&repo, &state, &["start", "-p", "dev", "--dry-run"], 0);
+    assert_eq!(start_ok["ok"], true);
+
+    // 2. Unknown bare token keeps explicit-pair guidance with no matchedPreset detail.
+    let unknown = cli_json(&repo, &state, &["start", "unknown", "--dry-run"], 2);
+    assert_eq!(unknown["error"]["code"], "INVALID_SELECTION");
+    assert!(unknown["error"]["details"]["matchedPreset"].is_null());
+    assert!(
+        unknown["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("service=environment")
+    );
+
+    // 3. `explain dev` suggests `runtree explain -p dev`.
+    let explain_pos = cli_json(&repo, &state, &["explain", "dev"], 2);
+    assert_eq!(explain_pos["error"]["code"], "INVALID_SELECTION");
+    assert!(
+        explain_pos["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runtree explain -p dev")
+    );
+
+    // 4. `inspect diff dev --vs prod` suggests `--preset-left dev` and `--preset-right prod`.
+    let diff_left = cli_json(
+        &repo,
+        &state,
+        &["inspect", "diff", "dev", "--vs", "api=local", "db=local"],
+        2,
+    );
+    assert_eq!(diff_left["error"]["code"], "INVALID_SELECTION");
+    assert!(
+        diff_left["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--preset-left dev")
+    );
+    let diff_right = cli_json(
+        &repo,
+        &state,
+        &["inspect", "diff", "api=local", "db=local", "--vs", "prod"],
+        2,
+    );
+    assert_eq!(diff_right["error"]["code"], "INVALID_SELECTION");
+    assert!(
+        diff_right["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--preset-right prod")
+    );
+
+    // 5. `--select dev` suggests `-p dev`.
+    let select_preset = cli_json(&repo, &state, &["verify", "--select", "dev"], 2);
+    assert_eq!(select_preset["error"]["code"], "INVALID_SELECTION");
+    assert!(
+        select_preset["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Pass `-p dev` instead of `--select dev`")
+    );
+}

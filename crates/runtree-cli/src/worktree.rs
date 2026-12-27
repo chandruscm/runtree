@@ -185,11 +185,15 @@ pub(crate) async fn handle_wt_cmd(
                     ));
                 }
                 (Some(s), true) => Some(catalog.resolve(s)?),
-                (None, false) => Some(catalog.compose(&target::composition_request(
+                (None, false) => Some(catalog.compose(&target::composition_request_with_hint(
                     &catalog,
                     None,
                     services,
                     vec![],
+                    Some(runtree_core::composition::PresetHint::Flag {
+                        command: "runtree wt setup",
+                        suffix: if dry_run { "--dry-run" } else { "" },
+                    }),
                 )?)?),
                 _ => None,
             };
