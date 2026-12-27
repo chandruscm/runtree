@@ -115,7 +115,8 @@ pair would request compatible launches (`concepts`).
 - When several providers can establish the same public settings and must agree, consider
   `contexts` and `bind` (`composition`). Check combinations with each provider alone and together.
 - Review resolved process inputs with `runtree start PAIRS --dry-run --text` and compare two
-  selections side-by-side with `runtree inspect diff A --vs B --text` to confirm env-file defaults,
+  selections side-by-side with `runtree inspect diff api=local --vs api=local db=local --text`
+  (space-separated pairs, or `--preset-left`/`--preset-right`) to confirm env-file defaults,
   credentials and overrides before launching.
 
 ### Deeper topics (read only when needed)
@@ -212,8 +213,8 @@ const MODEL_SECTION: &str = r#"## Mental model and primitive choices (`model`)
 | `--configured` vs effective launch env | Inspecting values produced by config layers before launch | Inspecting final values after launch-time route `PORT`/`HOST` overrides |
 
 Use `runtree inspect --text` to audit the whole configuration, `runtree inspect config --service SVC --env ENV --text`
-to expand YAML anchors, `runtree inspect diff A --vs B --text` to compare resolved inputs between
-two selections, and `runtree explain PAIRS --text` to inspect one selection."#;
+to expand YAML anchors, `runtree inspect diff api=local --vs api=local db=local --text` to compare
+resolved inputs between two selections, and `runtree explain PAIRS --text` to inspect one selection."#;
 
 const COMPOSITION_SECTION: &str = r#"## Selections and relationships (`composition`)
 
@@ -509,7 +510,9 @@ for repository scope). Apply these layers in order:
    `${VAR}` interpolation (unlike YAML `env:`). If an external tool normally interpolates its own
    `.env` file, override or expand the affected key explicitly in YAML `env:` so runtree does not
    pass a literal `${VAR}` value. `envExclude` filters loaded and inherited names or
-   trailing-wildcard prefixes before service-owned values are applied.
+   trailing-wildcard prefixes before service-owned values are applied. Preserve existing `.env`
+   files; missing gitignored `.env` files can be seeded from checked-in examples via
+   `runtree wt setup --from-example` or a stateless `prepare` task.
 2. `envCommand`: fetch additional or replacement values. Supply a command string or
    `{command, shell, format, ttl, timeout, required, sensitive, hint}`. Output a key-value object in
    `auto`, `json` or `dotenv` format. Outputs are marked sensitive (`sensitive: true`) by default;
@@ -1261,9 +1264,10 @@ exclusive with `--json`). Pass `--compact` for concise single-line JSON consiste
   effective YAML definition for a service environment (or the whole config when omitted), redacting
   declared `secrets:` literals and `sensitive: true` (default) `envCommand` command text by
   provenance while preserving `sensitive: false` commands verbatim.
-- `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` compares
-  resolved endpoints, public `exports` and process `env` between two selections side-by-side with
-  per-variable provenance and redaction, listing both changed inputs and unchanged inputs grouped
+- `runtree inspect diff <A_PAIRS...> --vs <B_PAIRS...> [--service SVC] [--all] --text` (for example
+  `runtree inspect diff api=local --vs api=local db=local --text`, or `--preset-left`/`--preset-right`)
+  compares resolved endpoints, public `exports` and process `env` between two selections side-by-side
+  with per-variable provenance and redaction, listing both changed inputs and unchanged inputs grouped
   by source (such as shared `envFiles`). Raw values are compared in memory before redaction so
   differing secrets appear under `env.changed[]` with `redactedDifference: true` (`(redacted values
   differ)` in `--text`) without revealing values (differing redacted values in `exports`, `command`

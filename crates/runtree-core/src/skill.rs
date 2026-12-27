@@ -270,7 +270,7 @@ pub fn render_operating_instructions(config: &RuntreeConfig) -> String {
 Replace PAIRS with every required `service=environment` pair. Use explicit choices or a complete preset.
 
 1. Check `runtree status --active --compact --json` for existing runs. Read `deployments[].lastVerify` and `deployments[].services.<id>.startupReadiness` (`readiness` in `start --json`) separately. Look for `services.<id>.url` and, when different, `services.<id>.originUrl`. Full `status --json` includes both under `worktrees[].deployments[]`.
-2. Review the project with `runtree inspect --text`, check active config layers with `runtree inspect config --paths`, and compare inputs with `runtree inspect diff A --vs B --text`. `env.changed[].redactedDifference` flags changes to hidden values.
+2. Review the project with `runtree inspect --text`, check active config layers with `runtree inspect config --paths`, and compare inputs with `runtree inspect diff api=local --vs api=local db=local --text` (space-separated pairs, or `--preset-left`/`--preset-right`). `env.changed[].redactedDifference` flags changes to hidden values.
 3. Check one selection with `runtree explain PAIRS --text`. JSON shows startup order in `launchWaves` and missing services in `error.details.missing`. Full JSON includes `services.<id>.requirements`, `prerequisitesCount`, `verifyCount` and `services.<id>.optionalReads`. Compact output may omit empty values. Use `--text` for readable output in pipes.
 4. Preview file setup and Git visibility with `runtree wt setup --dry-run --text`. Leave application `.env` files intact.
 5. When authorized, run `runtree start {start_target} --compact --json`. Ask before using `--yes`. Verify application behavior.

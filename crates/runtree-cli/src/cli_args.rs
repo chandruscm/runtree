@@ -1053,6 +1053,10 @@ pub(crate) enum InspectAction {
         compact: bool,
     },
     /// Compare resolved endpoints, exports and process inputs between two selections
+    #[command(after_help = "\
+Examples:
+  runtree inspect diff api=local --vs api=local db=local --text
+  runtree inspect diff --preset-left dev --preset-right staging --text")]
     Diff {
         /// Left selection as explicit service=environment pairs (exclusive with --preset-left)
         #[arg(value_name = "SERVICE=ENV")]
