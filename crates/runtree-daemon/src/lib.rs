@@ -1248,6 +1248,11 @@ print(msg)
             stop_err.details.as_ref().and_then(|d| d.get("holdingOp")),
             Some(&serde_json::json!("start"))
         );
+        assert!(
+            !stop_err.hint.as_deref().unwrap_or("").contains("--force"),
+            "op-lock busy hint must not suggest --force: {:?}",
+            stop_err.hint
+        );
 
         // 3. Conn 3 calling `start` (`wait_ms: 5000`) waits cleanly until Conn 1 disconnects (`release_all_for_conn`)
         let locks_wait = Arc::clone(&locks);

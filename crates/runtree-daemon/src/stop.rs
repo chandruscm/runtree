@@ -83,6 +83,42 @@ fn bounded_deadline_ms(ms: u64) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
+fn cancellation_in_progress_error(
+    run_id: &str,
+    err: RuntreeError,
+    wait_timeout_ms: u64,
+) -> RuntreeError {
+    let elapsed_ms = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("elapsedMs"))
+        .and_then(|v| v.as_u64());
+    let message = match elapsed_ms {
+        Some(ms) => format!(
+            "Cancellation for run {run_id} was accepted, but cleanup is still in progress ({ms}ms elapsed)"
+        ),
+        None => {
+            format!("Cancellation for run {run_id} was accepted, but cleanup is still in progress")
+        }
+    };
+    let mut out = RuntreeError::new("DEPLOYMENT_BUSY", message, ExitCode::Conflict)
+        .with_detail("id", serde_json::json!(run_id))
+        .with_detail("cancellationAccepted", serde_json::json!(true))
+        .with_detail("cleanupInProgress", serde_json::json!(true))
+        .with_detail("waitTimeoutMs", serde_json::json!(wait_timeout_ms))
+        .with_hint(
+            "Wait for the pending `start` command to finish and report `START_CANCELLED`. Cleanup (including process stop timeouts and teardown hooks) may outlive the run's entry in `runtree status --active`.",
+        );
+    if let Some(details) = err.details {
+        for field in ["key", "holdingOp", "elapsedMs"] {
+            if let Some(val) = details.get(field) {
+                out = out.with_detail(field, val.clone());
+            }
+        }
+    }
+    out
+}
+
 async fn cancel_pending_start(
     client: &mut DaemonClient,
     run: RunRecord,
@@ -122,7 +158,23 @@ async fn cancel_pending_start(
         });
     }
 
-    let snapshot_run = cancel_resp.run.unwrap_or(run);
+    finish_cancelled_pending_start(client, cancel_resp, Some(run), opts, deadline).await
+}
+
+async fn finish_cancelled_pending_start(
+    client: &mut DaemonClient,
+    cancel_resp: runtree_protocol::CancelStartResponse,
+    fallback_run: Option<RunRecord>,
+    opts: &StopOptions,
+    deadline: Option<Instant>,
+) -> RuntreeResult<StopDeploymentResult> {
+    let snapshot_run = cancel_resp.run.or(fallback_run).ok_or_else(|| {
+        RuntreeError::new(
+            "INTERNAL_ERROR",
+            "Missing run metadata for cancelled pending start",
+            ExitCode::GeneralError,
+        )
+    })?;
     // Wait for the aborted start to complete rollback and release its op locks.
     let rollback_lock_wait_ms = deadline
         .map(|dl| {
@@ -130,9 +182,19 @@ async fn cancel_pending_start(
             rem.min(CANCEL_WAIT_LOCK_MS)
         })
         .unwrap_or(CANCEL_WAIT_LOCK_MS);
-    client
+    if let Err(err) = client
         .acquire_op_lock(&snapshot_run.key.lock_key(), "stop", rollback_lock_wait_ms)
-        .await?;
+        .await
+    {
+        if err.code == "DEPLOYMENT_BUSY" {
+            return Err(cancellation_in_progress_error(
+                &snapshot_run.id,
+                err,
+                rollback_lock_wait_ms,
+            ));
+        }
+        return Err(err);
+    }
     let has_shared = !cancel_resp.acquired_shared.is_empty()
         || snapshot_run
             .scopes
@@ -145,13 +207,23 @@ async fn cancel_pending_start(
                 rem.min(CANCEL_WAIT_LOCK_MS)
             })
             .unwrap_or(CANCEL_WAIT_LOCK_MS);
-        client
+        if let Err(err) = client
             .acquire_op_lock(
                 &DeploymentKey::shared_operation_lock(&snapshot_run.key.repo_root),
                 "stop",
                 shared_lock_wait_ms,
             )
-            .await?;
+            .await
+        {
+            if err.code == "DEPLOYMENT_BUSY" {
+                return Err(cancellation_in_progress_error(
+                    &snapshot_run.id,
+                    err,
+                    shared_lock_wait_ms,
+                ));
+            }
+            return Err(err);
+        }
     }
 
     // Defensive owner-safe fallback cleanup in case the start process died before rolling back.
@@ -378,6 +450,12 @@ async fn stop_selection_connected(
                 .find(|r| r.key == *key && r.starting)
             {
                 return cancel_pending_start(client, run, opts, timeout_override_ms).await;
+            }
+            let cancel_resp = client.cancel_start(key.clone()).await?;
+            if cancel_resp.cancelled {
+                let deadline = timeout_override_ms.map(bounded_deadline_ms);
+                return finish_cancelled_pending_start(client, cancel_resp, None, opts, deadline)
+                    .await;
             }
             return Err(err);
         }
@@ -707,5 +785,36 @@ mod tests {
         assert_eq!(compute_wave_budget_ms(120, 3), 120);
         assert_eq!(compute_wave_budget_ms(50, 2), 100);
         assert_eq!(compute_wave_budget_ms(0, 1), 100);
+    }
+
+    #[test]
+    fn cancellation_in_progress_error_explains_cleanup_without_force_hint() {
+        let busy = RuntreeError::new(
+            "DEPLOYMENT_BUSY",
+            "Another `start` operation is already in progress for \"k\" (10050ms elapsed)",
+            ExitCode::Conflict,
+        )
+        .with_detail("key", serde_json::json!("k"))
+        .with_detail("holdingOp", serde_json::json!("start"))
+        .with_detail("elapsedMs", serde_json::json!(10_050));
+
+        let err = cancellation_in_progress_error("abc123def456", busy, 10_000);
+        assert_eq!(err.code, "DEPLOYMENT_BUSY");
+        assert_eq!(err.exit_code, ExitCode::Conflict.as_i32());
+        assert!(err.message.contains("abc123def456"));
+        assert!(err.message.contains("10050ms"));
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details["id"], "abc123def456");
+        assert_eq!(details["cancellationAccepted"], true);
+        assert_eq!(details["cleanupInProgress"], true);
+        assert_eq!(details["waitTimeoutMs"], 10_000);
+        assert_eq!(details["holdingOp"], "start");
+        let hint = err.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("START_CANCELLED"), "{hint}");
+        assert!(hint.contains("status --active"), "{hint}");
+        assert!(
+            !hint.contains("--force"),
+            "hint must never suggest repeating --force: {hint}"
+        );
     }
 }

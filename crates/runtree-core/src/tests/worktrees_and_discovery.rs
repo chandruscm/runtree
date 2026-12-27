@@ -975,6 +975,7 @@ services:
     };
     let daemon_info = runtree_protocol::DaemonInfo {
         runs: vec![pending_run],
+        cancelling_run_ids: vec![],
         protocol_version: runtree_protocol::PROTOCOL_VERSION,
         pid: 99999,
         version: "0.1.0".into(),

@@ -241,7 +241,7 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
         ) => service.as_slice(),
         _ => &[],
     };
-    let mut runs = match DaemonClient::try_connect().await? {
+    let (mut runs, cancelling_run_ids) = match DaemonClient::try_connect().await? {
         Some(mut client) => {
             if explicit
                 || matches!(
@@ -251,9 +251,10 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
             {
                 client.ensure_compatible().await?;
             }
-            client.ping().await?.runs
+            let info = client.ping().await?;
+            (info.runs, info.cancelling_run_ids)
         }
-        None => vec![],
+        None => (vec![], vec![]),
     };
     let is_stop = matches!(cli.command, Some(Commands::Stop { .. }));
     runs.retain(|run| {
@@ -283,6 +284,20 @@ pub async fn resolve(cli: &mut Cli) -> RuntreeResult<Option<String>> {
                 // Allow `runtree logs --id <rolled-back-id>`, `runtree traffic --id <id>`,
                 // and `runtree prompt debug --id <rolled-back-id>` to query daemon stores directly.
                 Ok(None)
+            } else if let Some(target_id) = id
+                && cancelling_run_ids.iter().any(|cid| cid == target_id)
+            {
+                Err(RuntreeError::new(
+                    "DEPLOYMENT_BUSY",
+                    format!("Cancellation for run {target_id} is already in progress"),
+                    ExitCode::Conflict,
+                )
+                .with_detail("id", json!(target_id))
+                .with_detail("cancellationAccepted", json!(true))
+                .with_detail("cleanupInProgress", json!(true))
+                .with_hint(
+                    "Wait for the pending `start` command to finish and report `START_CANCELLED`. Cleanup (including process stop timeouts and teardown hooks) may outlive the run's entry in `runtree status --active`.",
+                ))
             } else {
                 Err(
                     RuntreeError::new("RUN_NOT_FOUND", "No matching run", ExitCode::NotFound)

@@ -113,11 +113,6 @@ impl OpLockManager {
             let (holding_op, elapsed_ms) = blocker;
             let now = tokio::time::Instant::now();
             if wait_ms == 0 || now >= deadline {
-                let hint = if op == "stop" {
-                    "Wait for the in-flight operation to finish, or pass `--force` to stop immediately."
-                } else {
-                    "Wait for the in-flight operation to finish and re-run."
-                };
                 return Err(RuntreeError::new(
                     "DEPLOYMENT_BUSY",
                     format!(
@@ -128,7 +123,7 @@ impl OpLockManager {
                 .with_detail("key", serde_json::json!(key))
                 .with_detail("holdingOp", serde_json::json!(holding_op))
                 .with_detail("elapsedMs", serde_json::json!(elapsed_ms))
-                .with_hint(hint));
+                .with_hint("Wait for the in-flight operation to finish and re-run."));
             }
 
             let remaining = deadline.saturating_duration_since(now);
@@ -1821,30 +1816,35 @@ async fn process_client_line(
         }
         RpcMethod::Ping => {
             let settings = ctx.proxy.settings().await;
-            Ok(RpcResultData::Pong(DaemonInfo {
-                runs: {
-                    let runs = ctx.runs.lock().unwrap();
-                    let pending = ctx.pending_starts.lock().unwrap();
-                    let workers = ctx.workers.lock().unwrap();
-                    let mut combined: BTreeMap<
-                        runtree_protocol::DeploymentKey,
-                        runtree_protocol::RunRecord,
-                    > = BTreeMap::new();
-                    let cur = ctx.observation.current_cursor();
-                    for (k, r) in runs.iter() {
-                        let mut snap = workers.snapshot(r.clone());
+            let (active_runs, cancelling_run_ids) = {
+                let runs = ctx.runs.lock().unwrap_or_else(|e| e.into_inner());
+                let pending = ctx.pending_starts.lock().unwrap_or_else(|e| e.into_inner());
+                let workers = ctx.workers.lock().unwrap_or_else(|e| e.into_inner());
+                let mut combined: BTreeMap<
+                    runtree_protocol::DeploymentKey,
+                    runtree_protocol::RunRecord,
+                > = BTreeMap::new();
+                let mut cancelling = Vec::new();
+                let cur = ctx.observation.current_cursor();
+                for (k, r) in runs.iter() {
+                    let mut snap = workers.snapshot(r.clone());
+                    snap.cursor = Some(cur);
+                    combined.insert(k.clone(), snap);
+                }
+                for (k, entry) in pending.iter() {
+                    if !entry.cancelled {
+                        let mut snap = entry.run.clone();
                         snap.cursor = Some(cur);
                         combined.insert(k.clone(), snap);
+                    } else {
+                        cancelling.push(entry.run.id.clone());
                     }
-                    for (k, entry) in pending.iter() {
-                        if !entry.cancelled {
-                            let mut snap = entry.run.clone();
-                            snap.cursor = Some(cur);
-                            combined.insert(k.clone(), snap);
-                        }
-                    }
-                    combined.into_values().collect()
-                },
+                }
+                (combined.into_values().collect(), cancelling)
+            };
+            Ok(RpcResultData::Pong(DaemonInfo {
+                runs: active_runs,
+                cancelling_run_ids,
                 protocol_version: runtree_protocol::PROTOCOL_VERSION,
                 pid: std::process::id(),
                 version: ctx.version.clone(),

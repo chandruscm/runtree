@@ -905,6 +905,8 @@ pub struct WorktreeStatusGroup {
 pub struct DaemonInfo {
     #[serde(default)]
     pub runs: Vec<crate::RunRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelling_run_ids: Vec<String>,
     #[serde(default)]
     pub protocol_version: u32,
     pub pid: u32,

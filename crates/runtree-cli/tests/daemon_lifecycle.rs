@@ -1470,3 +1470,262 @@ presets:
     );
     assert_no_ephemeral_dirs(xdg_par.path());
 }
+
+#[test]
+fn pending_start_cancellation_reports_cleanup_in_progress_across_slow_trap_and_after_stop() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state");
+    let _daemon = DaemonGuard::for_state_dir(&state);
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+
+    // 1. Slow SIGTERM trap (>10s) vs fast SIGTERM trap (<1s) with `stop --id ID --force`.
+    // 2. Slow `afterStop` hook (>10s) vs fast `afterStop` hook (<1s) with `stop --id ID`
+    //    followed by a repeat `stop --id ID --force` while active status is empty.
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: cancel-slow
+tasks:
+  fast_hook:
+    timeout: 15s
+    command: |
+      echo start > fast_hook_1.flag
+      sleep 0.2
+      echo done > fast_hook_2.flag
+  slow_hook:
+    timeout: 30s
+    command: |
+      echo start > slow_hook_1.flag
+      sleep 12
+      echo done > slow_hook_2.flag
+services:
+  trap_fast:
+    environments:
+      local:
+        stdio: pipe
+        stopTimeout: 10s
+        command: |
+          trap 'sleep 0.2; exit 0' TERM INT
+          echo started > trap_fast.flag
+          while true; do sleep 0.2; done
+        ready:
+          command: "test -f never_ready.flag"
+          timeout: 45s
+          interval: 200ms
+  trap_slow:
+    environments:
+      local:
+        stdio: pipe
+        stopTimeout: 18s
+        command: |
+          trap 'sleep 12; exit 0' TERM INT
+          echo started > trap_slow.flag
+          while true; do sleep 0.2; done
+        ready:
+          command: "test -f never_ready.flag"
+          timeout: 45s
+          interval: 200ms
+  base_fast:
+    environments:
+      local:
+        stdio: pipe
+        command: "sleep 45"
+        afterStop: [fast_hook]
+  waiter_fast:
+    environments:
+      local:
+        stdio: pipe
+        dependsOn: [base_fast]
+        command: "echo up > waiter_fast_up.flag; sleep 45"
+        ready:
+          command: "test -f never_ready.flag"
+          timeout: 45s
+          interval: 200ms
+  base_slow:
+    environments:
+      local:
+        stdio: pipe
+        command: "sleep 45"
+        afterStop: [slow_hook]
+  waiter_slow:
+    environments:
+      local:
+        stdio: pipe
+        dependsOn: [base_slow]
+        command: "echo up > waiter_slow_up.flag; sleep 45"
+        ready:
+          command: "test -f never_ready.flag"
+          timeout: 45s
+          interval: 200ms
+"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+
+    let wait_for_starting_id = |expected_svc: &str| -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let status = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
+            if let Some(deps) = status["deployments"].as_array()
+                && let Some(dep) = deps
+                    .iter()
+                    .find(|d| d["starting"] == true && d["services"].get(expected_svc).is_some())
+            {
+                return dep["id"].as_str().unwrap().to_string();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for starting run containing {expected_svc}");
+    };
+    let wait_for_file = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !repo.join(name).exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for {name}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // Case A (below wait limit): fast SIGTERM trap succeeds cleanly on `stop --id --force`.
+    let mut fast_trap_start = ChildGuard::new(
+        state_command(&state)
+            .args(["start", "trap_fast=local", "--json"])
+            .current_dir(&repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let fast_trap_id = wait_for_starting_id("trap_fast");
+    wait_for_file("trap_fast.flag");
+    let stop_fast_trap = cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &fast_trap_id, "--force"],
+        0,
+    );
+    assert_eq!(stop_fast_trap["ok"], true);
+    let fast_trap_out = fast_trap_start.take().unwrap().wait_with_output().unwrap();
+    let fast_trap_err: Value = serde_json::from_slice(&fast_trap_out.stdout).unwrap();
+    assert_eq!(fast_trap_err["error"]["code"], "START_CANCELLED");
+
+    // Case B (below wait limit): fast `afterStop` hook completes cleanly before `stop` returns.
+    let mut fast_hook_start = ChildGuard::new(
+        state_command(&state)
+            .args(["start", "base_fast=local", "waiter_fast=local", "--json"])
+            .current_dir(&repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let fast_hook_id = wait_for_starting_id("waiter_fast");
+    wait_for_file("waiter_fast_up.flag");
+    let stop_fast_hook = cli_json(&repo, &state, &["stop", "--id", &fast_hook_id], 0);
+    assert_eq!(stop_fast_hook["ok"], true);
+    let fast_hook_out = fast_hook_start.take().unwrap().wait_with_output().unwrap();
+    let fast_hook_err: Value = serde_json::from_slice(&fast_hook_out.stdout).unwrap();
+    assert_eq!(fast_hook_err["error"]["code"], "START_CANCELLED");
+    assert!(repo.join("fast_hook_1.flag").exists());
+    assert!(repo.join("fast_hook_2.flag").exists());
+
+    // Case C (above 10s wait limit): slow SIGTERM trap with `stop --id --force` reports
+    // `DEPLOYMENT_BUSY` + `cancellationAccepted: true` without suggesting `--force`.
+    let mut slow_trap_start = ChildGuard::new(
+        state_command(&state)
+            .args(["start", "trap_slow=local", "--json"])
+            .current_dir(&repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let slow_trap_id = wait_for_starting_id("trap_slow");
+    wait_for_file("trap_slow.flag");
+    let stop_slow_trap = cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &slow_trap_id, "--force"],
+        5,
+    );
+    assert_eq!(stop_slow_trap["error"]["code"], "DEPLOYMENT_BUSY");
+    assert_eq!(
+        stop_slow_trap["error"]["details"]["cancellationAccepted"],
+        true
+    );
+    assert_eq!(
+        stop_slow_trap["error"]["details"]["cleanupInProgress"],
+        true
+    );
+    assert_eq!(stop_slow_trap["error"]["details"]["id"], slow_trap_id);
+    let trap_hint = stop_slow_trap["error"]["hint"].as_str().unwrap_or("");
+    assert!(trap_hint.contains("START_CANCELLED"), "{trap_hint}");
+    assert!(
+        !trap_hint.contains("--force"),
+        "slow cancellation hint must not suggest --force: {trap_hint}"
+    );
+    let slow_trap_out = slow_trap_start.take().unwrap().wait_with_output().unwrap();
+    let slow_trap_err: Value = serde_json::from_slice(&slow_trap_out.stdout).unwrap();
+    assert_eq!(slow_trap_err["error"]["code"], "START_CANCELLED");
+
+    // Case D (above 10s wait limit): slow `afterStop` hook outlives active status;
+    // repeat `stop --id ID --force` returns `DEPLOYMENT_BUSY` (not `RUN_NOT_FOUND`),
+    // then hook finishes and pending start exits `START_CANCELLED`.
+    let mut slow_hook_start = ChildGuard::new(
+        state_command(&state)
+            .args(["start", "base_slow=local", "waiter_slow=local", "--json"])
+            .current_dir(&repo)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let slow_hook_id = wait_for_starting_id("waiter_slow");
+    wait_for_file("waiter_slow_up.flag");
+    let stop_slow_hook = cli_json(&repo, &state, &["stop", "--id", &slow_hook_id], 5);
+    assert_eq!(stop_slow_hook["error"]["code"], "DEPLOYMENT_BUSY");
+    assert_eq!(
+        stop_slow_hook["error"]["details"]["cancellationAccepted"],
+        true
+    );
+    assert_eq!(
+        stop_slow_hook["error"]["details"]["cleanupInProgress"],
+        true
+    );
+    let hook_hint = stop_slow_hook["error"]["hint"].as_str().unwrap_or("");
+    assert!(hook_hint.contains("START_CANCELLED"), "{hook_hint}");
+    assert!(hook_hint.contains("status --active"), "{hook_hint}");
+    assert!(!hook_hint.contains("--force"), "{hook_hint}");
+
+    // Active status is empty while `slow_hook` is still running (marker 1 present, marker 2 pending).
+    let active_mid = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
+    assert_eq!(active_mid["deployments"].as_array().unwrap().len(), 0);
+    assert!(repo.join("slow_hook_1.flag").exists());
+    assert!(!repo.join("slow_hook_2.flag").exists());
+
+    // A repeat `stop --id ID --force` during cleanup reports `DEPLOYMENT_BUSY` (cancellationAccepted),
+    // NOT `RUN_NOT_FOUND`.
+    let repeat_stop = cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &slow_hook_id, "--force"],
+        5,
+    );
+    assert_eq!(repeat_stop["error"]["code"], "DEPLOYMENT_BUSY");
+    assert_eq!(
+        repeat_stop["error"]["details"]["cancellationAccepted"],
+        true
+    );
+    assert_eq!(repeat_stop["error"]["details"]["cleanupInProgress"], true);
+
+    // Pending start finishes cleanly once `slow_hook` completes.
+    let slow_hook_out = slow_hook_start.take().unwrap().wait_with_output().unwrap();
+    let slow_hook_err: Value = serde_json::from_slice(&slow_hook_out.stdout).unwrap();
+    assert_eq!(slow_hook_err["error"]["code"], "START_CANCELLED");
+    assert!(repo.join("slow_hook_2.flag").exists());
+
+    let final_active = cli_json(&repo, &state, &["status", "--active", "--compact"], 0);
+    assert_eq!(final_active["deployments"].as_array().unwrap().len(), 0);
+}
