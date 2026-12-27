@@ -61,6 +61,10 @@ or coordinator review.
 
 ## Reviews
 
+- [Review 008 · Round 5 fresh setup on `7308047`](008-round-5-terra.md) —
+  16 pinned projects, 15 Terra setups and one preflight block. Six passed,
+  one was partial, three failed and six were blocked. Controlled cancellation
+  tests distinguish a pending cleanup hook from a missing run.
 - [Review 007 · Round 4 full 16-project catalog on `4256e91` (`v0.2.0`)](007-round-4-full-catalog.md) —
   full 16-project fresh sweep on `v0.2.0` (`12/16` formal 4/4 pass — all-time
   high, `16/16` Gate 4 clean teardown, `12/16` perfect `12/12` rubric, `12/14`
