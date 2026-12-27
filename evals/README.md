@@ -303,8 +303,10 @@ in the same setup session.
    gaps, reference architecture, scoring, prior results and oracle.
 2. The Setup Agent investigates the project, authors **only `runtree.yaml`**,
    previews and verifies complete explicit `service=environment` selections live,
-   and omits `presets` and `defaultPreset` until requested. Preserve sources and
-   existing `.env` files. Record blocked and preview-only combinations separately.
+   and omits `presets` and `defaultPreset` until requested. Preserve tracked
+   sources and existing `.env` files (never overwrite them; hydrating missing
+   gitignored `.env` files from checked-in examples/templates is permitted).
+   Record blocked and preview-only combinations separately.
 3. Stop `T1_end` at the response. Expect the verified choices and a question
    about workflows to save, or a blocker. `turn1_setup = T1_end - T1_start`.
    Record any early presets or missing live selections. A fresh pass requires
