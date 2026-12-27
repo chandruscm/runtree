@@ -186,3 +186,7 @@ The reviewed Mosquitto setup can still supply the YAML for new replays.
 | 2026-12-27 | paperless-ngx | 2 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 320.41 | 43.6946 | — | 4/4 | 10/12 | pass | [51932d24](2026-12-27_paperless-ngx_codex-cloud-gpt-6-1-terra-51932d24.md) | — |
 | 2026-12-27 | mastodon | 2 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 628.081 | — | — | 2/4 | 8/12 | fail | [2b8e7b1e](2026-12-27_mastodon_codex-cloud-gpt-6-1-terra-2b8e7b1e.md) | — |
 | 2026-12-27 | ghost | 2 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 525.938 | 64.4531 | — | 3/4 | 8/12 | partial | [c443109e](2026-12-27_ghost_codex-cloud-gpt-6-1-terra-c443109e.md) | — |
+| 2026-12-27 | kafbat | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | — | — | — | 2/4 | — | blocked | [40690886](2026-12-27_kafbat_codex-cloud-gpt-6-1-terra-40690886.md) | — |
+| 2026-12-27 | qdrant | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 671.423 | 451.9538 | — | 4/4 | 11/12 | pass | [053a10d1](2026-12-27_qdrant_codex-cloud-gpt-6-1-terra-053a10d1.md) | — |
+| 2026-12-27 | plausible | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 909.351 | — | — | 2/4 | — | blocked | [70cef276](2026-12-27_plausible_codex-cloud-gpt-6-1-terra-70cef276.md) | — |
+| 2026-12-27 | polar | 3 | fresh | Codex Cloud / gpt-6.1-terra (default) | `7308047` | 240.856 | — | — | 2/4 | 5/12 | fail | [76cbfdf3](2026-12-27_polar_codex-cloud-gpt-6-1-terra-76cbfdf3.md) | — |
