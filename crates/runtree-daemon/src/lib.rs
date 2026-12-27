@@ -3179,6 +3179,59 @@ print(msg)
             live::validate_verify_targets_with_shared(&feat_ext, None, &[], &BTreeMap::new())
                 .is_ok()
         );
+
+        // 5. Exited owned runner pane (both fixed-port and dynamic-port) is reported as
+        // `runnerState: "exited"` with logs + restart/start guidance instead of placeholder/live retry.
+        let mut feat_api_run = feat_api.run_record();
+        feat_api_run
+            .origins
+            .insert("api".into(), ServiceOrigin::Runtree);
+        let exited_fixed_pane = PaneInfo {
+            pane_id: "p-feat-api-exited".into(),
+            deployment_id: feat_api.deployment_id.clone(),
+            repo_root: repo_root.clone(),
+            worktree_slug: "feat".into(),
+            worktree_path: feat_wt.path.clone(),
+            env_name: feat_api.env_name.clone(),
+            service_id: "api".into(),
+            scope: ServiceScope::Run,
+            name: "api".into(),
+            kind: PaneKind::Runner,
+            transport: runtree_protocol::PaneTransport::Pipe,
+            cwd: feat_wt.path.clone(),
+            command: "echo api".into(),
+            pid: None,
+            running: false,
+            exit_code: Some(1),
+            cols: 80,
+            rows: 24,
+            size_pct: None,
+            route_port: Some(18080),
+            allocated_ports: BTreeMap::new(),
+            health: None,
+            consecutive_failures: 0,
+            last_healthy_at: None,
+            last_health_error: None,
+            restart_count: 0,
+            telemetry: None,
+        };
+        let exited_err = live::validate_verify_targets_with_shared(
+            &feat_api,
+            Some(&feat_api_run),
+            &[exited_fixed_pane],
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(exited_err.code, "SERVICE_NOT_RUNNING");
+        let details = exited_err.details.as_ref().unwrap();
+        assert_eq!(details["runnerState"], "exited");
+        assert_eq!(details["exitedServices"][0]["service"], "api");
+        assert_eq!(details["exitedServices"][0]["exitCode"], 1);
+        let hint = exited_err.hint.as_deref().unwrap_or("");
+        assert!(hint.contains("runtree logs api --id "), "{hint}");
+        assert!(hint.contains("runtree restart api --id "), "{hint}");
+        assert!(hint.contains("runtree start "), "{hint}");
+        assert!(!hint.contains("runtree verify "), "{hint}");
     }
 
     #[tokio::test]

@@ -1430,9 +1430,11 @@ for 15 minutes via `runtree logs --id ID --text` (`retainedAfterRollback: true`)
 For proxied HTTP failures, inspect `runtree traffic --id ID --errors --text` or pass `X-Request-Id`,
 W3C `traceId`, or `Server-Timing: trace;desc="..."` from HTTP responses directly to
 `runtree logs --request-id` or `runtree traffic --request-id`.
-For `VERIFY_FAILED`, follow the returned `requestId` and retry `runtree verify --id ID --check CHECK`.
+For `VERIFY_FAILED`, follow the returned `requestId` and retry `runtree verify --id ID --check CHECK`
+when the runner is still live; if a runner exited (`runnerState: "exited"`), inspect `logs --id ID`
+and restart or start the selection again before re-verifying.
 `verify` returns `RUN_STARTING` while a run is still starting and `SERVICE_NOT_RUNNING` when a
-targeted service is no longer running. On `DAEMON_UNREACHABLE`, check `runtree daemon status`,
+targeted service is not running or has exited (`runnerState: "exited"`). On `DAEMON_UNREACHABLE`, check `runtree daemon status`,
 inspect sandbox socket permissions, clear any stale `RUNTREE_DAEMON_SOCKET` or pass `--state-dir DIR`.
 For task failures see `tasks`."#;
 

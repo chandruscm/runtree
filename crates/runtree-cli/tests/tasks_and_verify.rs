@@ -515,13 +515,22 @@ services:
     let result = cli_json(repo, &state, &["start", "app=local", "other=local"], 6);
     let err = &result["error"];
     assert_eq!(err["code"], "VERIFY_FAILED");
-    assert!(
-        err["hint"]
-            .as_str()
-            .unwrap()
-            .contains("--check app.inspect")
-    );
     let details = &err["details"];
+    let run_id = details["id"].as_str().unwrap();
+    assert_eq!(details["runnerState"], "exited");
+    assert_eq!(details["exitedServices"][0]["service"], "app");
+    assert_eq!(details["exitedServices"][0]["exitCode"], 33);
+    let hint = err["hint"].as_str().unwrap();
+    assert!(
+        hint.contains(&format!("runtree logs app --id {run_id} --text")),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(&format!("runtree restart app --id {run_id}")),
+        "{hint}"
+    );
+    assert!(hint.contains("runtree start "), "{hint}");
+    assert!(!hint.contains("--check app.inspect"), "{hint}");
     assert_eq!(details["checks"][0]["failure"]["processExitCode"], 9);
     assert_eq!(details["runRecorded"], true);
     let rows = details["services"].as_array().unwrap();
@@ -3373,4 +3382,239 @@ presets:
         "expected captured redacted exec output in JUnit XML: {xml}"
     );
     assert_no_ephemeral_dirs(xdg.path());
+}
+
+#[test]
+fn verify_distinguishes_exited_runner_from_failed_live_check() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let _guard = DaemonGuard::for_state_dir(&state);
+    fs::create_dir_all(&repo).unwrap();
+    init_preparation_repo(&repo);
+
+    // Server supporting three modes against the exact same HTTP `/check` verify probe:
+    // - `live`: stays alive and returns HTTP 500 on `/check`
+    // - `exit-on-first`: passes `/ready`, returns HTTP 500 on first `/check`, then exits 1
+    // - `exit-on-second`: passes `/ready` and first `/check` (200), then returns HTTP 500 and exits 1 on second `/check`
+    fs::write(
+        repo.join("srv.py"),
+        r#"import http.server, os, sys, threading
+
+mode = sys.argv[1]
+port = int(os.environ["PORT"])
+check_hits = 0
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        global check_hits
+        if self.path == "/ready":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ready")
+            return
+        if self.path == "/check":
+            check_hits += 1
+            if mode == "live":
+                print("LIVE_CHECK_500", flush=True)
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"still alive")
+                return
+            if mode == "exit-on-first":
+                print("CRASH_ON_VERIFY_START", flush=True)
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"crashing now")
+                self.wfile.flush()
+                os._exit(1)
+            if mode == "exit-on-second":
+                if check_hits == 1:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                print("CRASH_ON_STANDALONE_VERIFY", flush=True)
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"crashing on retry")
+                self.wfile.flush()
+                os._exit(1)
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("runtree.yaml"),
+        r#"
+version: 1
+project: verify-exited-vs-live
+routing: { mode: direct, host: 127.0.0.1 }
+services:
+  app:
+    environments:
+      live:
+        command: "python3 srv.py live"
+        stdio: pipe
+        route: true
+        ready: { http: "{{ origin }}/ready", timeout: 10s }
+        verify:
+          check: { http: "{{ origin }}/check", status: 200, timeout: 5s }
+      crash_start:
+        command: "python3 srv.py exit-on-first"
+        stdio: pipe
+        route: true
+        ready: { http: "{{ origin }}/ready", timeout: 10s }
+        verify:
+          check: { http: "{{ origin }}/check", status: 200, timeout: 5s }
+      crash_standalone:
+        command: "python3 srv.py exit-on-second"
+        stdio: pipe
+        route: true
+        ready: { http: "{{ origin }}/ready", timeout: 10s }
+        verify:
+          check: { http: "{{ origin }}/check", status: 200, timeout: 5s }
+"#,
+    )
+    .unwrap();
+
+    // 1. Live runner failing `/check`: preserves the targeted `runtree verify --id ... --check ...` retry hint.
+    let live_start = cli_json(&repo, &state, &["start", "app=live", "--compact"], 6);
+    assert_eq!(live_start["error"]["code"], "VERIFY_FAILED");
+    assert!(
+        live_start["error"]["details"]["runnerState"].is_null(),
+        "live failure must not claim runner exited: {live_start}"
+    );
+    let live_id = live_start["error"]["details"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let live_hint = live_start["error"]["hint"].as_str().unwrap_or("");
+    assert!(
+        live_hint.contains(&format!("runtree verify --id {live_id} --check app.check")),
+        "expected live targeted retry hint: {live_hint}"
+    );
+    let live_retry = cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &live_id, "--check", "app.check"],
+        6,
+    );
+    assert_eq!(live_retry["error"]["code"], "VERIFY_FAILED");
+    assert!(
+        live_retry["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("runtree verify --id {live_id} --check app.check"))
+    );
+    cli_json(&repo, &state, &["stop", "--id", &live_id, "--compact"], 0);
+
+    // 2. Exited runner failing `/check` during `start`: surfaces `runnerState: "exited"` with logs + restart/start
+    //    hint (not `verify --check`), and a follow-up `verify --id` returns `SERVICE_NOT_RUNNING` with `runnerState: "exited"`.
+    let crash_start = cli_json(&repo, &state, &["start", "app=crash_start", "--compact"], 6);
+    assert_eq!(crash_start["error"]["code"], "VERIFY_FAILED");
+    let crash_id = crash_start["error"]["details"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Wait briefly so the daemon reaps the exited child before checking follow-up `verify`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let st = cli_json(
+            &repo,
+            &state,
+            &["status", "--id", &crash_id, "--compact"],
+            0,
+        );
+        if st["deployments"][0]["services"]["app"]["state"] == "stopped" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected app runner to transition to stopped: {st}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if crash_start["error"]["details"]["runnerState"] == "exited" {
+        let hint = crash_start["error"]["hint"].as_str().unwrap_or("");
+        assert!(
+            hint.contains(&format!("runtree logs app --id {crash_id} --text")),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!("runtree restart app --id {crash_id}")),
+            "{hint}"
+        );
+        assert!(!hint.contains("runtree verify --id"), "{hint}");
+    }
+    let follow_up = cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &crash_id, "--check", "app.check"],
+        3,
+    );
+    assert_eq!(follow_up["error"]["code"], "SERVICE_NOT_RUNNING");
+    assert_eq!(follow_up["error"]["details"]["runnerState"], "exited");
+    assert_eq!(
+        follow_up["error"]["details"]["exitedServices"][0]["service"],
+        "app"
+    );
+    assert_eq!(
+        follow_up["error"]["details"]["exitedServices"][0]["exitCode"],
+        1
+    );
+    let follow_hint = follow_up["error"]["hint"].as_str().unwrap_or("");
+    assert!(
+        follow_hint.contains(&format!("runtree logs app --id {crash_id} --text")),
+        "{follow_hint}"
+    );
+    assert!(
+        follow_hint.contains(&format!("runtree restart app --id {crash_id}")),
+        "{follow_hint}"
+    );
+    assert!(follow_hint.contains("runtree start "), "{follow_hint}");
+    assert!(!follow_hint.contains("runtree verify "), "{follow_hint}");
+    cli_json(&repo, &state, &["stop", "--id", &crash_id, "--compact"], 0);
+
+    // 3. Runner that stays live during `start`, then exits during standalone `runtree verify --id`:
+    let ok_start = cli_json(
+        &repo,
+        &state,
+        &["start", "app=crash_standalone", "--compact"],
+        0,
+    );
+    let standalone_id = ok_start["id"].as_str().unwrap().to_string();
+    let crashed_verify = cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &standalone_id, "--check", "app.check"],
+        6,
+    );
+    assert_eq!(crashed_verify["error"]["code"], "VERIFY_FAILED");
+    // Re-check: if the process exited before the post-verify pane query, verify reports exited directly;
+    // otherwise a subsequent verify reports SERVICE_NOT_RUNNING with runnerState="exited".
+    let retry_after_crash = cli_json(
+        &repo,
+        &state,
+        &["verify", "--id", &standalone_id, "--check", "app.check"],
+        3,
+    );
+    assert_eq!(retry_after_crash["error"]["code"], "SERVICE_NOT_RUNNING");
+    assert_eq!(
+        retry_after_crash["error"]["details"]["runnerState"],
+        "exited"
+    );
+    cli_json(
+        &repo,
+        &state,
+        &["stop", "--id", &standalone_id, "--compact"],
+        0,
+    );
 }

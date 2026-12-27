@@ -374,16 +374,111 @@ pub fn verify_check_has_unallocated_port(chk: &ResolvedVerifyCheck) -> bool {
         || chk.json.values().any(json_contains_unallocated_port)
 }
 
-fn verify_start_hint(resolved: &ResolvedDeployment) -> String {
-    let selector = if resolved.env_name.contains('=') {
-        format!("--select {}", resolved.env_name)
+pub fn start_selection_args(resolved: &ResolvedDeployment) -> String {
+    if let Some(preset) = resolved.preset.as_deref() {
+        format!("-p {preset}")
+    } else if resolved.env_name.contains('=') {
+        resolved.env_name.replace(',', " ")
     } else {
         format!("-p {}", resolved.env_name)
+    }
+}
+
+pub fn format_exited_services(exited: &[(String, Option<i32>)]) -> String {
+    exited
+        .iter()
+        .map(|(service, code)| match code {
+            Some(c) => format!("{service} (exit code {c})"),
+            None => format!("{service} (exited)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn exited_services_json(exited: &[(String, Option<i32>)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        exited
+            .iter()
+            .map(|(service, exit_code)| {
+                serde_json::json!({
+                    "service": service,
+                    "exitCode": exit_code,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub fn exited_runner_verify_hint(
+    run_id: &str,
+    exited: &[(String, Option<i32>)],
+    resolved: &ResolvedDeployment,
+    request_id: Option<&str>,
+) -> String {
+    let log_cmd = match exited {
+        [(svc, _)] => format!("runtree logs {svc} --id {run_id} --text"),
+        _ => format!("runtree logs --id {run_id} --text"),
     };
+    let restart_cmd = match exited {
+        [(svc, _)] => format!("runtree restart {svc} --id {run_id}"),
+        _ => format!("runtree restart --id {run_id}"),
+    };
+    let start_cmd = format!(
+        "runtree start {} {}",
+        worktree_arg(&resolved.worktree.path),
+        start_selection_args(resolved)
+    );
+    let mut hint = format!("Inspect the last run's logs with `{log_cmd}`");
+    if let Some(rid) = request_id {
+        hint.push_str(&format!(
+            " (or `runtree logs --id {run_id} --request-id {rid}`)"
+        ));
+    }
+    hint.push_str(&format!(
+        ", fix the cause, then restart with `{restart_cmd}` or start again with `{start_cmd}` before verifying again."
+    ));
+    hint
+}
+
+/// Returns managed services in `resolved` whose owned runner pane in `run` has exited.
+pub fn find_exited_run_services(
+    resolved: &ResolvedDeployment,
+    run: &RunRecord,
+    panes: &[PaneInfo],
+) -> Vec<(String, Option<i32>)> {
+    let mut exited = Vec::new();
+    for svc in &resolved.services {
+        if !svc.managed {
+            continue;
+        }
+        if run.origins.get(&svc.id).copied() != Some(ServiceOrigin::Runtree) {
+            continue;
+        }
+        let svc_key = resolved.service_key(svc);
+        let mut matching = panes.iter().filter(|p| {
+            p.kind == PaneKind::Runner && p.service_id == svc.id && p.deployment_key() == svc_key
+        });
+        let mut saw_running = false;
+        let mut exited_code: Option<Option<i32>> = None;
+        for pane in &mut matching {
+            if pane.running {
+                saw_running = true;
+                break;
+            }
+            exited_code = Some(pane.exit_code);
+        }
+        if !saw_running && let Some(code) = exited_code {
+            exited.push((svc.id.clone(), code));
+        }
+    }
+    exited
+}
+
+fn verify_start_hint(resolved: &ResolvedDeployment) -> String {
     format!(
         "Start this selection first with `runtree start {} {}`, or inspect active runs with `runtree status --active --compact --json`.",
         worktree_arg(&resolved.worktree.path),
-        selector
+        start_selection_args(resolved)
     )
 }
 
@@ -413,6 +508,7 @@ pub fn validate_verify_targets_with_shared(
 
     for chk in &resolved.verify {
         let mut inactive_services = BTreeSet::new();
+        let mut exited_services: Vec<(String, Option<i32>)> = Vec::new();
         for svc_id in &chk.related_services {
             let Some(svc) = svc_by_id.get(svc_id.as_str()) else {
                 continue;
@@ -420,19 +516,12 @@ pub fn validate_verify_targets_with_shared(
             if !svc.managed {
                 continue;
             }
-            let owned = match recorded_run {
+            match recorded_run {
                 Some(run) => match run.origins.get(&svc.id).copied() {
-                    Some(ServiceOrigin::External) => true,
+                    Some(ServiceOrigin::External) => {}
                     Some(ServiceOrigin::Runtree) => {
                         let svc_key = resolved.service_key(svc);
-                        let has_pane = panes.iter().any(|p| {
-                            p.kind == PaneKind::Runner
-                                && p.service_id == svc.id
-                                && p.deployment_key() == svc_key
-                        });
-                        if !has_pane {
-                            false
-                        } else if svc.scope != ServiceScope::Run {
+                        let owner_matches = if svc.scope != ServiceScope::Run {
                             let owner_key = shared_service_key(
                                 &resolved.repo_root,
                                 &svc_key.owner_environment(),
@@ -443,15 +532,71 @@ pub fn validate_verify_targets_with_shared(
                                 .is_some_and(|owners| owners.contains(&resolved.deployment_id))
                         } else {
                             true
+                        };
+                        if !owner_matches {
+                            inactive_services.insert(svc.id.clone());
+                            continue;
+                        }
+                        let mut saw_running = false;
+                        let mut exited_code: Option<Option<i32>> = None;
+                        for p in panes.iter().filter(|p| {
+                            p.kind == PaneKind::Runner
+                                && p.service_id == svc.id
+                                && p.deployment_key() == svc_key
+                        }) {
+                            if p.running {
+                                saw_running = true;
+                                break;
+                            }
+                            exited_code = Some(p.exit_code);
+                        }
+                        if !saw_running {
+                            inactive_services.insert(svc.id.clone());
+                            if let Some(code) = exited_code {
+                                exited_services.push((svc.id.clone(), code));
+                            }
                         }
                     }
-                    _ => false,
+                    _ => {
+                        inactive_services.insert(svc.id.clone());
+                    }
                 },
-                None => false,
-            };
-            if !owned {
-                inactive_services.insert(svc.id.clone());
+                None => {
+                    inactive_services.insert(svc.id.clone());
+                }
             }
+        }
+
+        if !exited_services.is_empty() {
+            let names: Vec<String> = inactive_services.into_iter().collect();
+            let run_id = recorded_run
+                .map(|r| r.id.as_str())
+                .unwrap_or(resolved.deployment_id.as_str());
+            return Err(RuntreeError::new(
+                "SERVICE_NOT_RUNNING",
+                format!(
+                    "Cannot run verification check `{}`: managed service(s) {} exited for {} ({})",
+                    chk.id,
+                    format_exited_services(&exited_services),
+                    resolved.worktree.slug,
+                    resolved.env_name
+                ),
+                ExitCode::NotFound,
+            )
+            .with_detail("id", serde_json::json!(run_id))
+            .with_detail("check", serde_json::json!(chk.id))
+            .with_detail("worktree", serde_json::json!(resolved.worktree.slug))
+            .with_detail("env", serde_json::json!(resolved.env_name))
+            .with_detail("inactiveServices", serde_json::json!(names))
+            .with_detail("exitedServices", exited_services_json(&exited_services))
+            .with_detail("runnerState", serde_json::json!("exited"))
+            .with_detail("runRecorded", serde_json::json!(recorded_run.is_some()))
+            .with_hint(exited_runner_verify_hint(
+                run_id,
+                &exited_services,
+                resolved,
+                None,
+            )));
         }
 
         if !inactive_services.is_empty() {
@@ -471,6 +616,7 @@ pub fn validate_verify_targets_with_shared(
             .with_detail("worktree", serde_json::json!(resolved.worktree.slug))
             .with_detail("env", serde_json::json!(resolved.env_name))
             .with_detail("inactiveServices", serde_json::json!(names))
+            .with_detail("runnerState", serde_json::json!("not-running"))
             .with_detail("runRecorded", serde_json::json!(recorded_run.is_some()))
             .with_hint(verify_start_hint(resolved)));
         }
@@ -487,6 +633,7 @@ pub fn validate_verify_targets_with_shared(
             .with_detail("check", serde_json::json!(chk.id))
             .with_detail("worktree", serde_json::json!(resolved.worktree.slug))
             .with_detail("env", serde_json::json!(resolved.env_name))
+            .with_detail("runnerState", serde_json::json!("not-running"))
             .with_detail("runRecorded", serde_json::json!(recorded_run.is_some()))
             .with_hint(verify_start_hint(resolved)));
         }

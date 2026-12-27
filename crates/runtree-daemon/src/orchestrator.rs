@@ -2112,24 +2112,55 @@ async fn start_prepared(
             )
             .await;
             let ordered_checks = prioritize_failed_checks(&checks);
-            return Err(RuntreeError::new(
-                "VERIFY_FAILED",
-                format!(
-                    "Post-start verification failed ({failed_count}/{} checks failed): {first_err}",
-                    checks.len()
-                ),
-                ExitCode::ReadyTimeout,
-            )
-            .with_detail("id", serde_json::json!(resolved.deployment_id))
-            .with_detail("phase", "verification".into())
-            .with_detail("runRecorded", true.into())
-            .with_detail("serviceLogs", serde_json::json!(logs))
-            .with_detail("checks", serde_json::json!(ordered_checks))
-            .with_detail("services", serde_json::json!(actions))
-            .with_hint(format!(
-                "The run was retained. {}",
-                first.retry_hint(&resolved.deployment_id)
-            )));
+            let exited_runners: Vec<(String, Option<i32>)> = actions
+                .iter()
+                .filter(|a| a.observation.state == Some(ServiceState::Stopped))
+                .map(|a| (a.service_id.clone(), a.observation.process_exit_code))
+                .collect();
+            let (message, hint) = if exited_runners.is_empty() {
+                (
+                    format!(
+                        "Post-start verification failed ({failed_count}/{} checks failed): {first_err}",
+                        checks.len()
+                    ),
+                    format!(
+                        "The run was retained. {}",
+                        first.retry_hint(&resolved.deployment_id)
+                    ),
+                )
+            } else {
+                let exited_summary = crate::live::format_exited_services(&exited_runners);
+                (
+                    format!(
+                        "Post-start verification failed ({failed_count}/{} checks failed): {first_err}; managed service(s) {exited_summary} exited",
+                        checks.len()
+                    ),
+                    format!(
+                        "The run was retained, but {exited_summary} exited. {}",
+                        crate::live::exited_runner_verify_hint(
+                            &resolved.deployment_id,
+                            &exited_runners,
+                            &resolved,
+                            first.request_id.as_deref(),
+                        )
+                    ),
+                )
+            };
+            let mut err = RuntreeError::new("VERIFY_FAILED", message, ExitCode::ReadyTimeout)
+                .with_detail("id", serde_json::json!(resolved.deployment_id))
+                .with_detail("phase", "verification".into())
+                .with_detail("runRecorded", true.into())
+                .with_detail("serviceLogs", serde_json::json!(logs))
+                .with_detail("checks", serde_json::json!(ordered_checks))
+                .with_detail("services", serde_json::json!(actions))
+                .with_hint(hint);
+            if !exited_runners.is_empty() {
+                err = err.with_detail("runnerState", "exited".into()).with_detail(
+                    "exitedServices",
+                    crate::live::exited_services_json(&exited_runners),
+                );
+            }
+            return Err(err);
         }
         // Verification runs after RecordRun. Keep the recorded selection
         // available for inspection, including any subsequently exited panes.

@@ -2270,7 +2270,28 @@ pub(crate) async fn handle_verify_cmd(
             let passed = checks.len() - failed;
 
             if let Some(first) = checks.iter().find(|c| !c.ok) {
-                let retry = if recorded_run.is_some() {
+                let exited_runners = if let Some(ref run) = recorded_run {
+                    let latest_panes = match DaemonClient::try_connect().await {
+                        Ok(Some(mut c)) => c.list_panes().await.unwrap_or_default(),
+                        _ => vec![],
+                    };
+                    runtree_daemon::live::find_exited_run_services(&resolved, run, &latest_panes)
+                } else {
+                    vec![]
+                };
+                let retry = if !exited_runners.is_empty() {
+                    let exited_summary =
+                        runtree_daemon::live::format_exited_services(&exited_runners);
+                    format!(
+                        "Managed service(s) {exited_summary} exited. {}",
+                        runtree_daemon::live::exited_runner_verify_hint(
+                            &resolved.deployment_id,
+                            &exited_runners,
+                            &resolved,
+                            first.request_id.as_deref(),
+                        )
+                    )
+                } else if recorded_run.is_some() {
                     first.retry_hint(&resolved.deployment_id)
                 } else {
                     format!(
@@ -2289,24 +2310,37 @@ pub(crate) async fn handle_verify_cmd(
                 let reported_checks =
                     runtree_daemon::orchestrator::prioritize_failed_checks(&checks);
                 if should_emit_json(g_json) {
-                    let mut err = RuntreeError::new(
-                        "VERIFY_FAILED",
+                    let message = if exited_runners.is_empty() {
                         format!(
                             "Verification failed for {} ({env}): {failed}/{} check(s) failed",
                             wt.slug,
                             checks.len()
-                        ),
-                        ExitCode::ReadyTimeout,
-                    )
-                    .with_detail("worktree", json!(wt.slug))
-                    .with_detail("id", json!(resolved.deployment_id))
-                    .with_detail("env", json!(env))
-                    .with_detail("passed", json!(passed))
-                    .with_detail("failed", json!(failed))
-                    .with_detail("phase", "verification".into())
-                    .with_detail("serviceLogs", json!(logs))
-                    .with_detail("checks", json!(reported_checks))
-                    .with_hint(retry);
+                        )
+                    } else {
+                        format!(
+                            "Verification failed for {} ({env}): {failed}/{} check(s) failed; managed service(s) {} exited",
+                            wt.slug,
+                            checks.len(),
+                            runtree_daemon::live::format_exited_services(&exited_runners)
+                        )
+                    };
+                    let mut err =
+                        RuntreeError::new("VERIFY_FAILED", message, ExitCode::ReadyTimeout)
+                            .with_detail("worktree", json!(wt.slug))
+                            .with_detail("id", json!(resolved.deployment_id))
+                            .with_detail("env", json!(env))
+                            .with_detail("passed", json!(passed))
+                            .with_detail("failed", json!(failed))
+                            .with_detail("phase", "verification".into())
+                            .with_detail("serviceLogs", json!(logs))
+                            .with_detail("checks", json!(reported_checks))
+                            .with_hint(retry);
+                    if !exited_runners.is_empty() {
+                        err = err.with_detail("runnerState", "exited".into()).with_detail(
+                            "exitedServices",
+                            runtree_daemon::live::exited_services_json(&exited_runners),
+                        );
+                    }
                     if let Some(c) = verify_end_cursor {
                         err = err.with_detail("cursor", json!(c));
                     }
