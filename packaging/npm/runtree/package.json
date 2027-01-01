@@ -2,7 +2,7 @@
   "name": "@runtree/cli",
   "version": "0.2.0",
   "description": "Worktree-aware multi-environment local stack orchestrator with built-in PTY panes, reverse proxy, and 60fps TUI",
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "author": "Chandramohan Sudar",
   "homepage": "https://github.com/chandruscm/runtree#readme",
   "bugs": {
@@ -21,8 +21,8 @@
   "files": [
     "bin/runtree.js",
     "README.md",
-    "LICENSE-APACHE",
-    "LICENSE-MIT"
+    "LICENSE",
+    "NOTICE"
   ],
   "publishConfig": {
     "access": "public"

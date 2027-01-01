@@ -93,10 +93,11 @@ Pull requests created with AI coding tools are welcome as long as they meet the 
 - **Disclose AI assistance** briefly in your PR description.
 - **Review every line yourself.** Make sure you understand the diff, why it is needed, and how it fits [AGENTS.md](./AGENTS.md).
 - **Verify locally.** Run the build, linter, and test suite yourself—do not submit unverified or large, unfocused AI-generated PRs.
-- **License compatibility:** Ensure all submitted code is compatible with this repository's dual license (`MIT OR Apache-2.0`).
+- **License compatibility:** Ensure all submitted code is compatible with this repository's [Apache-2.0 license](./LICENSE) and [CLA](./CLA.md).
 - **Accountability:** You remain responsible for the correctness, clarity, and maintenance of your submission.
 
 ## Community & Licensing
 
 - All participants are expected to follow our [Code of Conduct](./CODE_OF_CONDUCT.md).
-- Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in runtree by you, as defined in the [Apache-2.0 license](./LICENSE-APACHE), shall be dual licensed under [MIT](./LICENSE-MIT) and [Apache-2.0](./LICENSE-APACHE), without any additional terms or conditions.
+- runtree is licensed under the [Apache License, Version 2.0](./LICENSE) (see [NOTICE](./NOTICE)).
+- External pull requests require signing our one-time [Contributor License Agreement (CLA)](./CLA.md). When you open your first pull request, an automated check will prompt you to confirm by commenting `I have read the CLA Document and I hereby sign the CLA` on the pull request. You retain copyright ownership of your contributions.

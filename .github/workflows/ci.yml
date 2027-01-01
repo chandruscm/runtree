@@ -42,10 +42,12 @@ jobs:
             evals/debug/fixtures/synth-remote-logs/fetch-logs \
             evals/debug/fixtures/synth-remote-logs/tail-logs
 
-      - name: Syntax-check Node packaging scripts
+      - name: Syntax-check and test Node scripts
         run: |
           node --check scripts/stage-npm.mjs
           node --check packaging/npm/runtree/bin/runtree.js
+          node --check .github/scripts/cla.mjs
+          node --test .github/scripts/cla.test.mjs
 
       - name: Syntax-check Python eval scripts
         run: |

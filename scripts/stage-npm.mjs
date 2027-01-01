@@ -9,7 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const WRAPPER_DIR = path.join(REPO_ROOT, 'packaging', 'npm', 'runtree');
 const CARGO_TOML_PATH = path.join(REPO_ROOT, 'Cargo.toml');
-const LICENSE_FILES = ['LICENSE-APACHE', 'LICENSE-MIT'];
+const LICENSE_FILES = ['LICENSE', 'NOTICE'];
 const README_PATH = path.join(REPO_ROOT, 'README.md');
 
 function copyLicenseFiles(destDir) {
