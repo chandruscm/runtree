@@ -128,7 +128,7 @@ jobs:
             packaging/homebrew/runtree.rb > dist-all/runtree.rb
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.formula.outputs.tag }}
           prerelease: ${{ contains(steps.formula.outputs.version, '-') }}
